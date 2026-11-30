@@ -1,3 +1,4 @@
+import {applyCargasListPeriod} from '../services/cargasListPeriod.js';
 import { acompanhamentoRouter, saveForecast, saveTripForecasts, forecastAlert, forecastFilter } from '../services/cargasAcompanhamento.js';
 import { createAsyncCache } from "../services/asyncCache.js";
 import { extraCatalogName } from '../services/itineraryExtraCatalog.js';
@@ -730,6 +731,7 @@ cargasViagensV2Router.get("/cargas-viagens-v2/cargas", async (req, res, next) =>
     void syncDeliveredCargasV2().catch((error) => req.log?.warn({ err: error }, "Falha ao sincronizar entregas V2"));
     const values = [];
     const where = [];
+    applyCargasListPeriod(req.query,"c.data",values,where);
     const forecastWhere = forecastFilter("carga",req.query.alerta);
     if (forecastWhere) where.push(forecastWhere);
     if (req.query.status === "veiculo_vinculado") {
@@ -923,6 +925,7 @@ cargasViagensV2Router.get("/cargas-viagens-v2/viagens", async (req, res, next) =
     void syncDeliveredCargasV2().catch((error) => req.log?.warn({ err: error }, "Falha ao sincronizar entregas V2"));
     const values = [];
     const where = [];
+    applyCargasListPeriod(req.query,"v.data",values,where);
     const forecastWhere = forecastFilter(req.query.etapa === "carregamento" ? "carregamento" : "viagem",req.query.alerta);
     if (forecastWhere) where.push(forecastWhere);
     if (text(req.query.status)) { values.push(text(req.query.status)); where.push(`v.situacao=$${values.length}`); }
