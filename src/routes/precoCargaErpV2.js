@@ -36,7 +36,16 @@ function average(rows, selector) {
   return rows.reduce((sum, row) => sum + num(selector(row)), 0) / rows.length;
 }
 
-function quotationPeriod(months) {
+export function quotationPeriod(months, inicio, fim) {
+  if (inicio || fim) {
+    const valid = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+    if (!valid(inicio) || !valid(fim) || inicio > fim) {
+      const error = new Error('Informe data inicial e final válidas, em ordem cronológica.');
+      error.status = 400;
+      throw error;
+    }
+    return { startDate: inicio, endDate: fim, months: null };
+  }
   const amount = Math.min(36, Math.max(3, Number.parseInt(months, 10) || 24));
   const endDate = new Date().toISOString().slice(0, 10);
   const start = new Date(`${endDate}T12:00:00`);
@@ -44,9 +53,9 @@ function quotationPeriod(months) {
   return { startDate: start.toISOString().slice(0, 10), endDate, months: amount };
 }
 
-const QUOTE_COLUMNS = { data: 'data', origem: 'origem', destino: 'destino', clienteInicial: 'cliente_inicial', clienteFinal: 'cliente_final', material: 'material', peso: 'peso', placa: 'placa', km: 'km', valor: 'valor', valorMotorista: 'valor_motorista', valorTonelada: 'valor_tonelada', ufOrigem: 'uf_origem', ufDestino: 'uf_destino' };
+const QUOTE_COLUMNS = { motorista: 'motorista', data: 'data', origem: 'origem', destino: 'destino', clienteInicial: 'cliente_inicial', clienteFinal: 'cliente_final', material: 'material', peso: 'peso', placa: 'placa', km: 'km', valor: 'valor', valorMotorista: 'valor_motorista', valorTonelada: 'valor_tonelada', ufOrigem: 'uf_origem', ufDestino: 'uf_destino' };
 const NUMERIC_QUOTE_FIELDS = new Set(['peso', 'km', 'valor', 'valorMotorista', 'valorTonelada']);
-const ENRICHED_QUOTE_FIELDS = new Set(['clienteInicial', 'clienteFinal', 'km', 'valorTonelada']);
+const ENRICHED_QUOTE_FIELDS = new Set(['clienteInicial', 'clienteFinal', 'km', 'valorTonelada', 'motorista']);
 const quoteValueSql = field => NUMERIC_QUOTE_FIELDS.has(field) ? `COALESCE(ROUND(${QUOTE_COLUMNS[field]}::numeric, 2)::text, '')` : `COALESCE(${QUOTE_COLUMNS[field]}::text, '')`;
 
 export function quotationPaging(input = {}) {
@@ -60,7 +69,7 @@ export function quotationPaging(input = {}) {
   return { page, pageSize, sort, direction, filters };
 }
 
-async function getQuotationHistory({ startDate, endDate, ufOrigem, ufDestino, municipioOrigem, municipioDestino, placa, material, vendedor, paging, optionsField, optionsSearch = "", optionsPage = 1 }) {
+async function getQuotationHistory({ startDate, endDate, ufOrigem, ufDestino, municipioOrigem, municipioDestino, placa, material, vendedor, paging, optionsField, optionsSearch = "", optionsPage = 1, summaryOnly = false }) {
   const values = [startDate, endDate, ufOrigem, ufDestino, placa, material, vendedor, municipioOrigem, municipioDestino];
   const baseConditions = [];
   const conditions = Object.entries(paging.filters).filter(([field, value]) => Array.isArray(value) || (field !== 'ufOrigem' && field !== 'ufDestino')).map(([field, value]) => {
@@ -80,12 +89,12 @@ async function getQuotationHistory({ startDate, endDate, ufOrigem, ufDestino, mu
     values.push('%' + normalize(optionsSearch).replace(/[\\%_]/g, char => '\\' + char) + '%');
     (ENRICHED_QUOTE_FIELDS.has(optionsField) ? conditions : baseConditions).push(`TRANSLATE(UPPER(${quoteValueSql(optionsField)}), 'ÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇ', 'AAAAAEEEEIIIIOOOOOUUUUC') LIKE $${values.length}`);
   }
-  values.push(optionsField ? 201 : paging.pageSize + 1, optionsField ? (optionsPage - 1) * 200 : (paging.page - 1) * paging.pageSize);
+  if (!summaryOnly) values.push(optionsField ? 201 : paging.pageSize + 1, optionsField ? (optionsPage - 1) * 200 : (paging.page - 1) * paging.pageSize);
   const limit = `$${values.length - 1}`, offset = `$${values.length}`;
   // Apply route/material filters and pagination before the expensive per-row lookups.
-  const earlyPage = !optionsField && !conditions.length && !vendedor && !ENRICHED_QUOTE_FIELDS.has(paging.sort);
-  const baseOptions = optionsField && !ENRICHED_QUOTE_FIELDS.has(optionsField) && !conditions.length && !vendedor;
-  const needsField = field => !optionsField || optionsField === field || Object.hasOwn(paging.filters, field);
+  const earlyPage = !summaryOnly && !optionsField && !conditions.length && !vendedor && !ENRICHED_QUOTE_FIELDS.has(paging.sort);
+  const baseOptions = (summaryOnly || optionsField) && !ENRICHED_QUOTE_FIELDS.has(optionsField) && !conditions.length && !vendedor;
+  const needsField = field => (!summaryOnly && !optionsField) || optionsField === field || Object.hasOwn(paging.filters, field);
   const { rows } = await clientPool.query(`
     WITH base AS (
       SELECT
@@ -102,7 +111,7 @@ async function getQuotationHistory({ startDate, endDate, ufOrigem, ufDestino, mu
         COALESCE(NULLIF(TRIM(natureza.nomenat), ''), NULLIF(con.tipocargacon::text, ''), 'Nao informado') AS material,
         COALESCE(con.pesocon, 0)::numeric AS peso,
         COALESCE(NULLIF(con.viagemvalorfretemotoristacon, 0), NULLIF(con.viagemvalorfretepesomotoristacon, 0), 0)::numeric AS valor_motorista,
-        con.representantecon,
+        con.representantecon, con.motoristacon,
         COALESCE(NULLIF(con.totalcon, 0), NULLIF(con.valorfretecon, 0), 0)::numeric AS valor,
         con.empresacon
       FROM logistica.conhecimentos con
@@ -130,7 +139,7 @@ async function getQuotationHistory({ startDate, endDate, ufOrigem, ufDestino, mu
       SELECT * FROM base ${baseConditions.length ? `WHERE ${baseConditions.join(' AND ')} ` : ''}${earlyPage ? `ORDER BY ${QUOTE_COLUMNS[paging.sort]} ${paging.direction}, id ${paging.direction} LIMIT ${limit} OFFSET ${offset}` : ''}
     ), enriched AS (
       SELECT
-        b.id, b.data,
+        b.id, b.data, COALESCE(motorista.nomemot, '') AS motorista,
         b.placa, b.origem, b.destino, b.uf_origem, b.uf_destino, b.material, b.peso, b.valor_motorista,
         COALESCE(NULLIF(cliente_inicial.fantasiacli, ''), NULLIF(cliente_inicial.nomecli, ''), 'Nao informado') AS cliente_inicial,
         COALESCE(NULLIF(cliente_final.fantasiacli, ''), NULLIF(cliente_final.nomecli, ''), 'Nao informado') AS cliente_final,
@@ -139,22 +148,25 @@ async function getQuotationHistory({ startDate, endDate, ufOrigem, ufDestino, mu
         CASE WHEN b.peso > 0 THEN b.valor * 1000 / b.peso ELSE NULL END AS valor_tonelada,
         COALESCE(viagem.km, 0)::numeric AS km
       FROM page_base b
+      LEFT JOIN LATERAL (
+        SELECT m.nomemot FROM frotas.motoristas m WHERE m.codigomot=b.motoristacon
+        ORDER BY (m.empresamot=b.empresacon) DESC, m.ativomot DESC NULLS LAST, m.empresamot LIMIT 1
+      ) motorista ON ${needsField('motorista')}
       LEFT JOIN LATERAL (SELECT nomecli, fantasiacli FROM gerais.clientes WHERE codigocli=b.cliente_inicial_codigo ORDER BY (empresacli=b.empresacon) DESC LIMIT 1) cliente_inicial ON ${needsField('clienteInicial')}
       LEFT JOIN LATERAL (SELECT nomecli, fantasiacli FROM gerais.clientes WHERE codigocli=b.cliente_final_codigo ORDER BY (empresacli=b.empresacon) DESC LIMIT 1) cliente_final ON ${needsField('clienteFinal')}
       LEFT JOIN LATERAL (
         SELECT COALESCE(NULLIF(TRIM(p.nomepes), ''), NULLIF(TRIM(p.fantasiapes), ''), r.codigorep::text) AS nome
         FROM logistica.representantes r LEFT JOIN gerais.pessoas p ON p.codigorepresentantepes=r.codigorep
         WHERE r.codigorep=b.representantecon LIMIT 1
-      ) comercial ON ${!optionsField || Boolean(vendedor)}
+      ) comercial ON ${(!summaryOnly && !optionsField) || Boolean(vendedor)}
       LEFT JOIN LATERAL (
         SELECT COALESCE(NULLIF(cvg.kmdiferencacvg, 0), NULLIF(COALESCE(cvg.kmchegadacvg, 0)-COALESCE(cvg.kmsaidacvg, 0), 0), 0)::numeric AS km
         FROM logistica.controleviagens cvg WHERE cvg.codigocvg=b.viagem LIMIT 1
       ) viagem ON ${needsField('km')}
       WHERE ($7::text='' OR COALESCE(comercial.nome, '') ILIKE '%' || $7 || '%')
     )
-    SELECT ${optionsField ? `DISTINCT ${quoteValueSql(optionsField)} AS value` : '*'} FROM ${baseOptions ? 'page_base' : 'enriched'} ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-    ORDER BY ${optionsField ? 'value ASC' : `${QUOTE_COLUMNS[paging.sort]} ${paging.direction}, id ${paging.direction}`}
-    LIMIT ${limit} OFFSET ${earlyPage ? '0' : offset}
+    SELECT ${summaryOnly ? 'COUNT(*)::integer AS quantidade, COALESCE(SUM(valor), 0) AS total' : optionsField ? `DISTINCT ${quoteValueSql(optionsField)} AS value` : '*'} FROM ${baseOptions ? 'page_base' : 'enriched'} ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+    ${summaryOnly ? '' : `ORDER BY ${optionsField ? 'value ASC' : `${QUOTE_COLUMNS[paging.sort]} ${paging.direction}, id ${paging.direction}`} LIMIT ${limit} OFFSET ${earlyPage ? '0' : offset}`}
   `, values);
   return rows;
 }
@@ -266,9 +278,11 @@ precoCargaErpV2Router.post("/cargas-viagens-v2/gestao/cotacao", async (req, res,
     if ((ufOrigem && !/^[A-Z]{2}$/.test(ufOrigem)) || (ufDestino && !/^[A-Z]{2}$/.test(ufDestino))) {
       return res.status(400).json({ error: "Informe UFs válidas." });
     }
-    const period = quotationPeriod(input.meses);
+    let period;
+    try { period = quotationPeriod(input.meses, input.inicio, input.fim); }
+    catch (error) { return res.status(400).json({ error: error.message }); }
     const paging = quotationPaging(input);
-    const key = JSON.stringify([paging, optionsField, optionsSearch, optionsPage]) + `cotacao:${ufOrigem}:${municipioOrigem}:${ufDestino}:${municipioDestino}:${placa}:${material}:${vendedor}:${period.months}`;
+    const key = JSON.stringify([paging, optionsField, optionsSearch, optionsPage]) + `cotacao:${ufOrigem}:${municipioOrigem}:${ufDestino}:${municipioDestino}:${placa}:${material}:${vendedor}:${period.startDate}:${period.endDate}:${input.includeSummary === true}`;
     const cached = cache.get(key);
     if (cached && Date.now() - cached.at < CACHE_MS) return res.json(cached.data);
 
@@ -282,11 +296,24 @@ precoCargaErpV2Router.post("/cargas-viagens-v2/gestao/cotacao", async (req, res,
       cache.set(key, { at: Date.now(), data });
       return res.json(data);
     }
+    let totalFiltrado;
+    if (input.includeSummary === true) {
+      const summaryKey = JSON.stringify(['summary', paging.filters, ufOrigem, ufDestino, municipioOrigem, municipioDestino, placa, material, vendedor, period.startDate, period.endDate]);
+      const saved = cache.get(summaryKey);
+      if (saved && Date.now() - saved.at < CACHE_MS) totalFiltrado = saved.data;
+      else {
+        const [summary] = await getQuotationHistory({ startDate: period.startDate, endDate: period.endDate, ufOrigem, ufDestino, municipioOrigem, municipioDestino, placa, material, vendedor, paging, summaryOnly: true });
+        totalFiltrado = { quantidade: num(summary?.quantidade), total: round(summary?.total) };
+        if (cache.size >= 200) cache.delete(cache.keys().next().value);
+        cache.set(summaryKey, { at: Date.now(), data: totalFiltrado });
+      }
+    }
     const rows = fetched.slice(0, paging.pageSize);
     const data = {
       filtros: { ufOrigem, ufDestino, municipioOrigem, municipioDestino, placa, material, vendedor, meses: period.months },
       periodo: { inicio: period.startDate, fim: period.endDate },
       page: paging.page, pageSize: paging.pageSize, hasMore: fetched.length > paging.pageSize,
+      totalFiltrado,
       resumo: {
         quantidade: rows.length,
         media: round(average(rows, row => num(row.valor))),
@@ -296,6 +323,7 @@ precoCargaErpV2Router.post("/cargas-viagens-v2/gestao/cotacao", async (req, res,
       },
       fretes: rows.map((row) => ({
         id: row.id,
+        motorista: row.motorista,
         data: row.data,
         origem: row.origem,
         destino: row.destino,

@@ -114,3 +114,36 @@ test('aplica UFs antes de paginar e ordena pelo valor por tonelada', async t => 
   assert.equal(body.fretes[0].valorTonelada,250);
   assert.equal(body.fretes[1].valorTonelada,null);
 });
+
+test('valida intervalo de emissão antes de consultar o ERP', async t => {
+  const query = t.mock.method(clientPool, 'query', async () => ({rows:[]}));
+  const app=express();app.use(express.json());app.use(precoCargaErpV2Router);
+  for (const input of [{inicio:'2026-11-25',fim:'2026-11-10'},{inicio:'2026-02-30',fim:'2026-03-01'},{inicio:'2026-11-01'},{inicio:'invalid',fim:'2026-11-30'}]) {
+    await request(app).post('/cargas-viagens-v2/gestao/cotacao').send(input).expect(400);
+  }
+  assert.equal(query.mock.callCount(),0);
+});
+test('totaliza todos os resultados com o mesmo período e filtros, reutilizando o total entre páginas', async t => {
+  const queries=[];
+  t.mock.method(clientPool,'query',async(sql,params)=>{
+    queries.push({sql,params});
+    return {rows:sql.includes('COUNT(*)::integer AS quantidade')?[{quantidade:80,total:'12345.67'}]:[{id:'cte:1:A:123',valor:100,motorista:'José'}]};
+  });
+  const app=express();app.use(express.json());app.use(precoCargaErpV2Router);
+  const input={inicio:'2026-11-10',fim:'2026-11-25',includeSummary:true,filters:{placa:['ABC1D23'],motorista:'José'}};
+  for (const page of [1,2]) {
+    const {body}=await request(app).post('/cargas-viagens-v2/gestao/cotacao').send({...input,page}).expect(200);
+    assert.deepEqual(body.totalFiltrado,{quantidade:80,total:12345.67});
+    assert.equal(body.fretes[0].motorista,'José');
+  }
+  const aggregates=queries.filter(q=>q.sql.includes('COUNT(*)::integer AS quantidade'));
+  assert.equal(aggregates.length,1);
+  const {sql,params}=aggregates[0];
+  assert.deepEqual(params.slice(0,2),['2026-11-10','2026-11-25']);
+  assert.ok(params.includes('%JOSE%'));
+  assert.match(sql,/FROM enriched WHERE/);
+  assert.doesNotMatch(sql,/OFFSET/);
+  assert.doesNotMatch(sql,/FROM base[^)]*ORDER BY/);
+  assert.match(sql,/motorista ON true/);
+  assert.match(sql,/cliente_inicial ON false/);
+});

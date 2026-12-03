@@ -34,6 +34,7 @@ test('ERP import baselines, retries incomplete OS, deduplicates and updates dead
       INSERT INTO automacao_mensagem_manutencao(id,placa,titulo,ativo,tipo_controle,intervalo_km,km_proximo_envio)
       VALUES(1,'ABC1D23','Troca de óleo',true,'km',40000,140000),
       (2,'ABC1D23','Troca de filtro intermediário',true,'km',20000,120000);`);
+    await client.query('CREATE TABLE manutencao_produtos_erp (origem jsonb, automacao_id int, registro_id bigint)');
     const db = {connect: async () => ({release(){}, query(sql, params) {
       if (['BEGIN','COMMIT','ROLLBACK'].includes(sql)) return Promise.resolve({rows:[]});
       // This test owns an isolated schema, so it must not compete with a live sync.

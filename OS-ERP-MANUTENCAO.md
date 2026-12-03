@@ -30,3 +30,31 @@ Consultar `manutencao_os_erp` para estados, motivos de pendência e IDs de hist�
 `manutencao_os_erp_estado` guarda início e última execução bem-sucedida. Erros ficam
 no log da API. `MAINTENANCE_ERP_SYNC_ENABLED=false` desliga a varredura periódica;
 a atualização antes dos alertas permanece obrigatória. Ambiente read-only não grava.
+
+## Conferência de produtos da OS externa
+
+A migração `096_manutencao_produtos_erp.sql` deve ser aplicada antes da versão
+que inclui a conferência: `node scripts/apply-maintenance-products.mjs`.
+O script aplica somente essa migração, com checksum e transação.
+
+Em Manutenção preventiva → Lançamentos da OS externa, a consulta lê os 11
+produtos mapeados para RXO6C18 (Cummins) e RXW7J14, RYI6H21, RAA8G18,
+RAA8G58 (MAN). Usa placa do item, data de entrada/emissão e KM do cabeçalho.
+OS com placas diferentes, quantidade não positiva, data inválida ou KM ausente
+não podem ser confirmadas. Nenhuma escrita é feita no ERP.
+
+Esta primeira fase exige conferência humana da substituição efetiva e da
+conclusão do plano escolhido. Compra ou complemento de óleo não é troca.
+Não há confirmação automática por código de produto. A consulta inclui antigos
+lançamentos; eles nunca alteram referências sem confirmação. Sem plano adequado,
+o item pode ir somente ao histórico; nenhum intervalo é criado por inferência.
+Filtros de combustível/separador/óleo oferecem os planos intermediários da placa;
+a confirmação exige que aquela troca conclua a manutenção do plano escolhido.
+
+Cada item tem chave de empresa, série, OS, fornecedor e sequência. A confirmação
+reconsulta o ERP, compara o snapshot, usa a mesma trava da sincronização de óleo,
+registra autor e histórico e altera somente o plano escolhido em uma transação.
+A OS não atualiza o mesmo plano duas vezes, mesmo cruzando importação por serviço
+e por produto. Itens adicionais podem ser registrados somente no histórico.
+Fontes alteradas após confirmação são sinalizadas para revisão, sem reimportação.
+O odômetro atual não é alterado e as notificações continuam no fluxo existente.
