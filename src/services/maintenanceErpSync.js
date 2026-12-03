@@ -74,6 +74,8 @@ export async function syncMaintenanceErp({db = pool, load = loadExternalOrders, 
       const records = [];
       if (!reason) {
         for (const plan of matches) {
+          const reviewed = (await client.query(`SELECT registro_id FROM ${tableName('manutencao_produtos_erp')} WHERE origem->>'chave_os'=$1 AND automacao_id=$2 LIMIT 1`, [order.chave, plan.id])).rows[0];
+          if (reviewed) { records.push(reviewed.registro_id); continue; }
           const result = await registerMaintenance(db, {
             automacao_id: plan.id, placa: vehicles[0], tipo_movimento: 'troca_oleo_motor',
             descricao: 'Troca de óleo do motor — OS externa ERP', data_servico: order.data,

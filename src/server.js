@@ -1,3 +1,4 @@
+import {maintenanceProductsRouter} from './routes/maintenanceProducts.js';
 import { startAnttMonitor } from "./services/anttMonitor.js";
 import {driverAdvancesRouter} from './routes/driverAdvances.js';
 import cors from "cors";
@@ -168,6 +169,7 @@ app.use("/api", usuariosRouter);
 app.use('/api',notasRouter);
 app.use('/api',colaboradoresRouter);
 app.use("/api", pneusRouter);
+app.use("/api", maintenanceProductsRouter);
 app.use("/api", manutencaoRouter);
 app.use("/api", manutencaoPlantaoRouter);
 app.use("/api", consultaViagensRouter);
