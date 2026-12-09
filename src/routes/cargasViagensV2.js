@@ -299,22 +299,24 @@ const cargaSelect = () => `
    LEFT JOIN ${VIAGENS()} v ON v.id = vc.viagem_id
 `;
 
-const viagemSelect = () => `
-  SELECT v.*,
+export const viagemSelect = (financialOnly = false) => `
+  SELECT ${financialOnly ? "v.id" : "v.*"},
     COALESCE((
       SELECT JSONB_AGG(JSONB_BUILD_OBJECT(
-        'id', c.id, 'codigo', c.codigo_carga, 'cliente', c.cliente, 'bonificacao', c.bonificacao,
+        'id', c.id, 'bonificacao', c.bonificacao,
         'quitacaoHistorica', c.dados_legados->'quitacao_historica',
+        ${financialOnly ? "" : `
+        'codigo', c.codigo_carga, 'cliente', c.cliente,
         'clienteFinal', c.cliente_final, 'tomadorServico', c.tomador_servico,
         'origem', c.cidade_origem, 'ufOrigem', c.uf_origem,
         'destino', c.cidade_destino, 'ufDestino', c.uf_destino,
-         'material', c.material, 'peso', c.peso_kg, 'volumes', c.volumes, 'valorCliente', c.valor_cliente, 'status', c.status,
+         'material', c.material, 'peso', c.peso_kg, 'volumes', c.volumes, 'valorCliente', c.valor_cliente, 'status', c.status,`}
         'documentos', COALESCE((
           SELECT JSONB_AGG(JSONB_BUILD_OBJECT(
             'id', d.id, 'tipo', d.tipo_documento, 'numero', d.numero_documento,
-            'chave', d.chave_documento, 'link', d.link_documento,
-            'empresa', d.empresa_documento, 'serie', d.serie_documento,
-            'observacoes', d.observacoes
+            'chave', d.chave_documento,
+            'empresa', d.empresa_documento, 'serie', d.serie_documento
+            ${financialOnly ? "" : ", 'link', d.link_documento, 'observacoes', d.observacoes"}
           ) ORDER BY d.id) FROM ${DOCUMENTOS()} d WHERE d.carga_id = c.id
         ), '[]'::jsonb)
       ) ORDER BY c.id)
@@ -966,11 +968,23 @@ cargasViagensV2Router.get("/cargas-viagens-v2/viagens", async (req, res, next) =
     }
     const { page, pageSize, offset } = pagination(req.query);
     if (financialFilter) {
-      const { rows } = await pool.query(`${viagemSelect()} ${whereSql} ORDER BY v.data DESC,v.id DESC`, values);
-      const enriched = await enrichViagensFinancial(rows.map(mapViagem), req.log);
+      const { rows } = await pool.query(`${viagemSelect(true)} ${whereSql} ORDER BY v.data DESC,v.id DESC`, values);
+      const enriched = await enrichViagensFinancial(rows, req.log);
       const filtered = enriched.filter((item) => item.financeiro.status === financialFilter);
+      const pageItems = filtered.slice(offset, offset + pageSize);
+      const financialById = new Map(pageItems.map(item => [String(item.id), item]));
+      const details = pageItems.length ? await pool.query(
+        `${viagemSelect()} WHERE v.id=ANY($1::bigint[]) ORDER BY v.data DESC,v.id DESC`,
+        [pageItems.map(item => item.id)],
+      ) : { rows: [] };
+      const items = details.rows.map(mapViagem).map(item => {
+        const financial = financialById.get(String(item.id));
+        const byCarga = new Map(financial.cargas.map(carga => [String(carga.id), carga.financeiro]));
+        return { ...item, financeiro: financial.financeiro,
+          cargas: item.cargas.map(carga => ({ ...carga, financeiro: byCarga.get(String(carga.id)) })) };
+      });
       return res.json({
-        items: filtered.slice(offset, offset + pageSize),
+        items,
         total: filtered.length,
         page,
         pageSize,

@@ -1,5 +1,6 @@
 import { clientPool } from "../db/clientPool.js";
 import { compareFuel, previousFuelPeriod } from "./fuelComparison.js";
+import { buildFuelKmAudit, fuelDays } from "./fuelKmAudit.js";
 
 const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
 const round = (value) => Math.round(value * 100) / 100;
@@ -28,12 +29,13 @@ const family = (name) =>
             : null;
 
 export function validateFuelKm(rows) {
-  const previous = new Map();
+  const days = new Map(fuelDays(rows.filter(r=>family(r.combustivel) && family(r.combustivel)!=="aditivo")).map(d=>[`${d.placa}|${d.data}`,d]));
   const checked = new Map();
   for (const row of [...rows].sort(
     (a, b) => a.data.localeCompare(b.data) || num(a.id) - num(b.id),
   )) {
-    const before = previous.get(row.placa);
+    const reference = days.get(`${row.placa}|${row.data}`)?.anterior;
+    const before = reference ? {data:reference.data,odometro:reference.maiorKm} : null;
     let issue =
       row.km > 0 && row.litros > 0
         ? null
@@ -53,8 +55,6 @@ export function validateFuelKm(rows) {
       if (row.km > days * 24 * 120)
         issue = "KM incompatível com o intervalo entre abastecimentos.";
     }
-    if (family(row.combustivel) && family(row.combustivel) !== "aditivo")
-      previous.set(row.placa, row);
     checked.set(row, { ...row, kmValido: !issue, kmMotivo: issue });
   }
   return rows.map((row) => checked.get(row));
@@ -192,6 +192,13 @@ export function aggregateFuel(rows) {
 }
 
 export function buildFuelAnalysis(rows, filters, previousPeriod) {
+  // Mesma classificação de veículos leves utilizada na conferência de notas.
+  rows = rows.filter(r => {
+    if (["MHJ4931", "NCF5288"].includes(r.placa)) return false;
+    const trailer = Number(r.tipoVeiculo) === 2 || Number(r.tipoVeiculoCte) === 1;
+    const light = !trailer && Number(r.eixos) > 0 && Number(r.eixos) <= 2 && Number(r.tipoVeiculo) !== 1;
+    return !light;
+  });
   const options = {
     placas: [...new Set(rows.map((r) => r.placa))].sort(),
     combustiveis: [
@@ -253,6 +260,7 @@ export function buildFuelAnalysis(rows, filters, previousPeriod) {
   current.comparison = compareFuel(current, previous, previousPeriod);
   current.filterOptions = options;
   current.period = { startDate: filters.startDate, endDate: filters.endDate };
+  current.kmConferencia = buildFuelKmAudit(filtered, filters);
   current.combustivelLabel =
     filters.combustivel === "diesel"
       ? "Diesel (todos os tipos)"
@@ -303,15 +311,25 @@ export async function getFuelAnalysis(filters) {
       conditions.push("COALESCE(v.tipopropriedadevei::text,'T')<>'P'");
     const promise = clientPool
       .query(
-        `SELECT a.dataaba::date::text AS data, a.codigoaba::text AS id,
+        `WITH historico AS (
+          SELECT a.*, MAX(a.dataaba) FILTER (WHERE a.dataaba < $1::date AND a.kilometragematualaba > 0)
+            OVER (PARTITION BY UPPER(TRIM(a.veiculoaba)), a.combustivelaba, a.postocombustivelaba) AS dia_referencia
+          FROM frotas.abastecimentos a
+          WHERE a.statusaba IN (1,2) AND a.dataaba < ($2::date+1)
+            AND NULLIF(TRIM(a.veiculoaba),'') IS NOT NULL
+            ${filters.empresa ? "AND a.empresaaba::text=$3" : ""}
+        )
+        SELECT a.dataaba::date::text AS data, a.codigoaba::text AS id, a.empresaaba::text AS empresa,
+      a.ciclohodometroaba AS "cicloHodometro",
       UPPER(TRIM(a.veiculoaba::text)) AS placa,a.litrosaba AS litros,a.totalaba AS total,
       a.diferencakilometragemaba AS km,a.kilometragematualaba AS odometro,a.valorlitroaba AS "valorLitroTabela",
       a.valordescontoaba AS desconto,a.combustivelaba::text AS "combustivelCodigo",COALESCE(produto.nomepro,'Não identificado') AS combustivel,
       a.postocombustivelaba::text AS posto,COALESCE(posto.nome,'Posto '||a.postocombustivelaba::text,'Não informado') AS "postoNome",
       posto.cidade AS "postoCidade",posto.uf AS "postoUf",a.financeiroaba AS financeiro,
       COALESCE(NULLIF(v.modelovei,''),NULLIF(v.marcamodelorenavamvei,''),'Não informado') AS modelo,
+      v.tipovei AS "tipoVeiculo",v.tipoveiculoctevei AS "tipoVeiculoCte",v.numeroeixosvei AS eixos,
       v.centrocustovei::text AS centro,centro.nomeccs AS "centroNome",COALESCE(marca.nomemar,v.marcavei::text) AS marca,v.anomodelovei::text AS ano
-      FROM frotas.abastecimentos a
+      FROM historico a
       LEFT JOIN LATERAL (SELECT v.* FROM frotas.veiculos v WHERE UPPER(TRIM(v.placavei::text))=UPPER(TRIM(a.veiculoaba::text)) AND NULLIF(TRIM(v.placavei::text),'') IS NOT NULL ORDER BY (v.empresavei=a.empresaaba) DESC,v.empresavei LIMIT 1) v ON true
       LEFT JOIN LATERAL (SELECT p.nomepro FROM estoque.produtos p WHERE p.codigopro=a.combustivelaba ORDER BY (p.empresapro=a.empresaaba) DESC,p.empresapro LIMIT 1) produto ON true
       LEFT JOIN LATERAL (SELECT c.nomeccs FROM financeiro.centroscustos c WHERE c.codigoccs=v.centrocustovei AND (c.empresaccs=v.empresavei OR c.empresaccs IS NULL) ORDER BY (c.empresaccs=v.empresavei) DESC NULLS LAST LIMIT 1) centro ON true
@@ -320,7 +338,7 @@ export async function getFuelAnalysis(filters) {
         FROM gerais.fornecedores f LEFT JOIN localidades.cep z ON z.codigocep::text=regexp_replace(COALESCE(f.cepfor::text,''),'\\D','','g')
         LEFT JOIN localidades.cidades c ON c.codigocid=z.cidadecep LEFT JOIN localidades.estados e ON e.codigoest=c.estadocid
         WHERE f.codigofor=a.postocombustivelaba ORDER BY (f.empresafor=a.empresaaba) DESC,f.empresafor LIMIT 1) posto ON true
-      WHERE a.dataaba >= $1::date AND a.dataaba < ($2::date+1) ${conditions.length ? "AND " + conditions.join(" AND ") : ""}
+      WHERE (a.dataaba >= $1::date OR a.dataaba = a.dia_referencia) ${conditions.length ? "AND " + conditions.join(" AND ") : ""}
       ORDER BY a.dataaba DESC,a.codigoaba DESC`,
         params,
       )
