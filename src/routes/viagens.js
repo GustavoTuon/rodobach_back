@@ -697,7 +697,7 @@ viagensRouter.get("/viagens/documentos-financeiros", async (req, res, next) => {
         con.dataemissaocon AS emissao,
         NULLIF(TRIM(con.chavectecon), '') AS chave,
         NULLIF(TRIM(con.veiculocon), '') AS placa,
-        COALESCE(NULLIF(TRIM(cli.fantasiacli), ''), NULLIF(TRIM(cli.nomecli), ''), 'Cliente nao informado') AS cliente,
+        COALESCE(NULLIF(TRIM(cli.nomecli), ''), NULLIF(TRIM(cli.fantasiacli), ''), 'Tomador nao informado') AS cliente,
         ARRAY_REMOVE(ARRAY_AGG(DISTINCT nf.notafiscalcnf::integer ORDER BY nf.notafiscalcnf::integer), NULL) AS notas,
         ARRAY_REMOVE(ARRAY_AGG(DISTINCT NULLIF(TRIM(nf.chavenfecnf::text), '')), NULL) AS chaves_nfe,
         jsonb_agg(DISTINCT jsonb_build_object('numero', nf.notafiscalcnf, 'chave', NULLIF(TRIM(nf.chavenfecnf::text), '')))
@@ -707,7 +707,14 @@ viagensRouter.get("/viagens/documentos-financeiros", async (req, res, next) => {
         ON nf.empresacnf=con.empresacon AND nf.seriecnf=con.seriecon AND nf.codigocnf=con.codigocon
       LEFT JOIN LATERAL (
         SELECT c.fantasiacli,c.nomecli FROM gerais.clientes c
-        WHERE c.codigocli=con.clientecon
+        WHERE c.codigocli = CASE con.tomadorservicoctecon
+          WHEN 0 THEN con.clientecon
+          WHEN 1 THEN con.expedidorcon
+          WHEN 2 THEN con.recebedorcon
+          WHEN 3 THEN con.destinatariocon
+          WHEN 4 THEN con.tomadorservicooutroscon
+          ELSE NULL
+        END
         ORDER BY (c.empresacli=con.empresacon) DESC,c.empresacli LIMIT 1
       ) cli ON TRUE
       WHERE COALESCE(con.statuscon, 0) <> 3
