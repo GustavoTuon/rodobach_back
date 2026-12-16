@@ -2,6 +2,7 @@ import {applyCargasListPeriod} from '../services/cargasListPeriod.js';
 import { acompanhamentoRouter, saveForecast, saveTripForecasts, forecastAlert, forecastFilter } from '../services/cargasAcompanhamento.js';
 import { createAsyncCache } from "../services/asyncCache.js";
 import { extraCatalogName } from '../services/itineraryExtraCatalog.js';
+import { parseItinerario } from '../services/viagemItinerario.js';
 import { listResponsaveis, resolveResponsavel } from '../services/cargaResponsavel.js';
 import { parseVolumes, validateCargaVolumes } from "../services/cargaVolumes.js";
 import { searchTripDocuments, documentType } from "../services/viagemDocumentoErp.js";
@@ -215,6 +216,7 @@ function mapViagem(row) {
   return {
     id: Number(row.id),
     numero: row.numero_viagem,
+    itinerario: row.itinerario || [],
     acompanhamento: row.acompanhamento || {},
     previsao: row.acompanhamento?.previsao || null,
     alerta: forecastAlert(row, "viagem"),
@@ -1035,6 +1037,18 @@ cargasViagensV2Router.put("/cargas-viagens-v2/viagens/:id/documento-erp", async 
     res.json({documentoErp:documento});
   } catch(error) { if (client) await client.query('ROLLBACK'); next(error); }
   finally { client?.release(); }
+});
+
+cargasViagensV2Router.put('/cargas-viagens-v2/viagens/:id/itinerario', async (req, res, next) => {
+  try {
+    const itinerario = parseItinerario(req.body?.itinerario);
+    const user = auditUser(req.user);
+    const { rows } = await pool.query(`UPDATE ${VIAGENS()} SET itinerario=$2::jsonb,
+      atualizado_por_id=$3,atualizado_por_login=$4,atualizado_em=NOW() WHERE id=$1 RETURNING id`,
+      [req.params.id, JSON.stringify(itinerario), user.id, user.login]);
+    if (!rows.length) return res.status(404).json({ error: 'Viagem não encontrada.' });
+    res.json({ itinerario });
+  } catch (error) { next(error); }
 });
 
 cargasViagensV2Router.get("/cargas-viagens-v2/viagens/:id", async (req, res, next) => {

@@ -1,0 +1,1 @@
+ALTER TABLE viagens_v2 ADD COLUMN IF NOT EXISTS itinerario JSONB NOT NULL DEFAULT '[]'::jsonb;
