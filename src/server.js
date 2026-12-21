@@ -1,5 +1,6 @@
 import {maintenanceProductsRouter} from './routes/maintenanceProducts.js';
 import { startAnttMonitor } from "./services/anttMonitor.js";
+import { minhaViagemRouter } from './routes/minhaViagem.js';
 import {driverAdvancesRouter} from './routes/driverAdvances.js';
 import cors from "cors";
 import express from "express";
@@ -76,7 +77,7 @@ app.use(cors({
 app.use("/api/manutencao-plantao", express.json({ limit: "6mb" }));
 app.use("/api/frota/colaboradores", express.json({ limit: "5mb" }));
 app.use(express.json({ limit: "2mb" }));
-app.use("/api/auth/login", rateLimit({
+app.use(["/api/auth/login", "/api/auth/change-password"], rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
   standardHeaders: "draft-7",
@@ -164,6 +165,7 @@ app.use("/api", financeiroRouter);
 app.use('/api',driverAdvancesRouter);
 app.use("/api", viagensRouter);
 app.use("/api", cargasViagensV2Router);
+app.use('/api', minhaViagemRouter);
 app.use("/api", precoCargaErpV2Router);
 app.use("/api", usuariosRouter);
 app.use('/api',notasRouter);
@@ -205,4 +207,12 @@ export function startServer() {
   });
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) startServer();
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const server = startServer();
+  // Let active requests finish before the container is removed.
+  process.once("SIGTERM", () => {
+    const deadline = setTimeout(() => process.exit(1), 30000);
+    deadline.unref();
+    server.close(() => process.exit(0));
+  });
+}

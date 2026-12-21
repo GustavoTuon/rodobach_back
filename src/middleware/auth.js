@@ -22,6 +22,9 @@ export async function requireAuth(req, res, next) {
       return res.status(401).json({ error: "Sessao revogada. Faca login novamente." });
     }
     req.user = publicUser(user);
+    if (req.user.mustChangePassword && !["/auth/me", "/auth/change-password"].includes(req.path)) {
+      return res.status(403).json({error:"Troque sua senha inicial para continuar.", code:"PASSWORD_CHANGE_REQUIRED"});
+    }
     next();
   } catch (error) {
     // Database outages are not invalid credentials; preserve the browser session.

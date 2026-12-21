@@ -19,7 +19,8 @@ import { expenseAccess, isExpenseDriver, requireExpensePlate } from "../services
 
 export const manutencaoPlantaoRouter = express.Router();
 const TABLE = () => tableName("manutencao_plantao");
-const LIST_COLUMNS = `id,placa,valor,servico,observacao,fornecedor,fornecedor_codigo,fornecedor_empresa,
+const LIST_COLUMNS = `id,placa,portal_devolucao,pendencia_devolucao,valor,servico,observacao,fornecedor,fornecedor_codigo,fornecedor_empresa,
+  viagem_portal_id,(SELECT numero_viagem FROM ${tableName('viagens_v2')} portal_v WHERE portal_v.id=viagem_portal_id) AS viagem_portal_numero,
   usuario_id,usuario_login,data_despesa,documento,documento_erp,documentos_erp,revisao,criado_em,conferido_em,conferido_login,forma_pagamento_codigo,forma_pagamento_empresa,forma_pagamento_nome,descarga,tipo_documento,numero_fogo,viagem_despesa,dados_pagamento,
   pneu_vinculado,reembolso,hora_despesa,perfil_autor,justificativa_sem_nota,pago,lancado,data_pagamento,origem,litros,hodometro,local_despesa,combustivel_tipo,cliente_nota,hodometro_telemetria_em,(comprovante_foto IS NOT NULL) AS tem_comprovante,(painel_foto IS NOT NULL) AS tem_painel,(bomba_foto IS NOT NULL) AS tem_bomba,valor_combustivel,arla_litros,arla_valor`;
 const canRegister = requirePermission("manutencao-plantao");
@@ -41,6 +42,8 @@ manutencaoPlantaoRouter.get('/manutencao-plantao/reembolsos/:id/documentos',canR
 });
 const photoSchema = z.string().max(1500000).regex(/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/).nullable();
 const schema = z.object({
+  requestId: z.uuid().optional(),
+  portalTripId: z.string().regex(/^[1-9][0-9]{0,14}$/).optional(),
   reimbursementExpected:z.boolean().optional(),
   withoutVehicle:z.boolean().optional(),
   acknowledgeRecentDuplicate:z.boolean().optional(),
@@ -89,12 +92,15 @@ manutencaoPlantaoRouter.post('/manutencao-plantao/duplicidades',canRead,async(re
       FROM ${TABLE()} WHERE excluido_em IS NULL AND placa=$1 AND valor=$2
       AND lower(regexp_replace(trim(fornecedor),'\\s+',' ','g'))=lower(regexp_replace(trim($3::text),'\\s+',' ','g'))
       AND criado_em >= NOW()-INTERVAL '3 days' AND criado_em <= NOW()
-      AND ($4::uuid IS NULL OR id<>$4) ORDER BY criado_em DESC LIMIT 20`,[plate,amount,supplier,excludeId||null]);
+      AND ($4::uuid IS NULL OR id<>$4) AND ($5::integer IS NULL OR usuario_id=$5) ORDER BY criado_em DESC LIMIT 20`,[plate,amount,supplier,excludeId||null,isExpenseDriver(req.user) ? req.user.id : null]);
     res.set('Cache-Control','no-store').json({matches:rows.map(row=>({id:row.id,plate:row.placa,amount:Number(row.valor),supplier:row.fornecedor,service:row.servico,document:row.documento,expenseDate:row.data_despesa,createdAt:row.criado_em}))});
   }catch(error){next(error);}
 });
 function record(row) {
   return {reimbursement:row.reembolso || {status:row.descarga?.reimbursement ? "a_cobrar" : "nao_aplicavel",customer:row.descarga?.cte?.customerName || "",document:"",receivedDate:null,note:""},paymentDetails:row.dados_pagamento || null,documentType:row.tipo_documento || null,tireFireNumber:row.numero_fogo || "",trip:row.viagem_despesa || null,expenseTime: row.hora_despesa || null, authorProfile: row.perfil_autor || null, receiptReason: row.justificativa_sem_nota || "", fuelType: row.combustivel_tipo || "", customerName: row.cliente_nota || "", odometerDate: row.hodometro_telemetria_em || null, source: row.origem || "colaborador", liters: row.litros == null ? null : Number(row.litros), odometer: row.hodometro == null ? null : Number(row.hodometro),
+    repayment: row.pendencia_devolucao ?? null,
+    devolucao: row.portal_devolucao,
+    portalTrip: row.viagem_portal_id ? {id:String(row.viagem_portal_id),number:row.viagem_portal_numero || String(row.viagem_portal_id)} : null,
     arlaLiters: row.arla_litros == null ? null : Number(row.arla_litros),
     arlaAmount: row.arla_valor == null ? null : Number(row.arla_valor),
     fuelAmount: row.valor_combustivel == null ? null : Number(row.valor_combustivel),
@@ -199,7 +205,7 @@ manutencaoPlantaoRouter.get("/manutencao-plantao/placas/:plate/localizacao", can
 });
 manutencaoPlantaoRouter.get("/manutencao-plantao/lancamentos", canRead, async (req, res, next) => {
   try {
-    const {rows} = await pool.query(`SELECT ${LIST_COLUMNS} FROM ${TABLE()} WHERE excluido_em IS NULL ORDER BY criado_em DESC`);
+    const {rows} = await pool.query(`SELECT ${LIST_COLUMNS} FROM ${TABLE()} WHERE excluido_em IS NULL AND ($1::integer IS NULL OR usuario_id=$1) ORDER BY criado_em DESC`, [isExpenseDriver(req.user) ? req.user.id : null]);
     res.json(await reimbursementList(rows.map(record)));
   } catch (error) { next(error); }
 });
@@ -239,6 +245,10 @@ async function mutate(req, res, next, action) {
   let expenseTrip = null;
   try {
     const body = req.body;
+    const repaymentAction = action === "open_repayment" || action === "settle_repayment";
+    if (repaymentAction && (req.user.readOnly || !hasAction(req,"pagamento-despesas"))) {
+      return res.status(403).json({error:"Sem permissão para controlar devoluções."});
+    }
     if (action === "correct_amount" && (!canManage(req) || req.user.readOnly)) return res.status(403).json({error:"Somente administradores podem corrigir valores."});
     if (body.reimbursementExpected !== undefined && action !== "create") return res.status(400).json({error:"Altere o reembolso pelo controle da despesa."});
     if (body.reimbursementExpected !== undefined && body.service === "Descarga") return res.status(400).json({error:"Informe o reembolso no vínculo da descarga."});
@@ -258,6 +268,10 @@ async function mutate(req, res, next, action) {
         if (body.plate || body.service !== "Outros") return res.status(400).json({error:"A placa é obrigatória em manutenção, abastecimento e descarga. Somente Outros permite despesa sem veículo."});
         if (body.trip || body.unloading || body.tire || body.tireFireNumber || body.odometer != null) return res.status(400).json({error:"Uma despesa sem veículo não pode ter viagem, pneu ou quilometragem."});
       } else if (!body.plate) return res.status(400).json({error:"Selecione a placa ou marque Despesa sem veículo vinculado."});
+      if (isExpenseDriver(req.user)) {
+        if (!['Abastecimento','Manutenção'].includes(body.service)) return res.status(403).json({error:'Escolha abastecimento ou manutenção.'});
+        body.source='motorista';
+      }
       await requireExpensePlate(req.user, body.plate);
       if (body.paid !== undefined || body.posted !== undefined) return res.status(400).json({error:"Atualize os controles na despesa."});
       const error = await validateRegistration(body);
@@ -273,12 +287,28 @@ async function mutate(req, res, next, action) {
     // Serialize writes, including edits and confirmations, to prevent concurrent duplicates.
     await client.query(`LOCK TABLE ${TABLE()} IN SHARE ROW EXCLUSIVE MODE`);
     const reject = async (status,error) => {await client.query("ROLLBACK"); return res.status(status).json({error});};
+    if (body.requestId) {
+      if (action !== 'create' || !isExpenseDriver(req.user)) return await reject(400,'Identificador de envio inválido.');
+      const saved = (await client.query(`SELECT * FROM ${TABLE()} WHERE id=$1 AND usuario_id=$2 AND placa=$3 AND excluido_em IS NULL`,[body.requestId,req.user.id,body.plate])).rows[0];
+      if (saved) {
+        if (saved.servico!==body.service || Number(saved.valor)!==body.amount || String(saved.viagem_portal_id || '')!==(body.portalTripId || '')) return await reject(409,'Envio já registrado. Confira o histórico.');
+        await client.query('COMMIT');
+        return res.json({record:record(saved)});
+      }
+    }
+    if (body.portalTripId) {
+      if (action !== 'create' || !isExpenseDriver(req.user)) return await reject(403,'Vínculo de viagem inválido.');
+      const trip = await client.query(`SELECT id FROM ${tableName('viagens_v2')}
+        WHERE id=$1 AND situacao IN ('aguardando_cte','em_transito') AND tipo_propriedade='FROTA' AND (motorista_usuario_id IS NULL OR motorista_usuario_id=$3)
+        AND regexp_replace(upper(placa_veiculo),'[^A-Z0-9]','','g')=$2 FOR SHARE`,[body.portalTripId,body.plate,req.user.id]);
+      if (!trip.rows.length) return await reject(409,'A viagem mudou. Atualize a tela e confira a placa.');
+    }
     let before = null;
     if (action !== "create") {
       before = (await client.query(`SELECT * FROM ${TABLE()} WHERE id=$1 AND excluido_em IS NULL FOR UPDATE`,[req.params.id])).rows[0];
       if (!before) return await reject(404,"Lançamento não encontrado.");
       if (["edit","delete"].includes(action) && !canManage(req) && String(before.usuario_id) !== String(req.user.id)) return await reject(403,"Você só pode alterar seus próprios lançamentos.");
-      if ((before.conferido_em || before.pago) && !["check", "uncheck", "status", "correct_amount"].includes(action)) return await reject(409,"Lançamento conferido ou pago não pode ser editado ou excluído.");
+      if (!repaymentAction && (before.conferido_em || before.pago) && !["check", "uncheck", "status", "correct_amount"].includes(action)) return await reject(409,"Lançamento conferido ou pago não pode ser editado ou excluído.");
       if (before.revisao !== body.version) return await reject(409,"Este lançamento foi alterado. Atualize a lista antes de continuar.");
     }
     if (body.erpDocuments !== undefined && body.erpDocument !== undefined) return await reject(400,"Envie a lista de documentos sem o campo antigo de vínculo.");
@@ -286,6 +316,36 @@ async function mutate(req, res, next, action) {
     if (action === "edit" && before.placa !== body.plate && (expenseErpDocumentsOf(before).length || before.reembolso?.erpDocument)) return await reject(409,"Remova os vínculos ERP antes de trocar a placa da despesa.");
     const documents = body.erpDocuments === undefined ? null : await resolveExpenseErpDocuments(body.erpDocuments,before);
     let after;
+    if (before?.pendencia_devolucao?.status === "open" &&
+        (body.paymentDate === null || action === "delete")) {
+      return await reject(409,"Há uma devolução em aberto. A despesa e o pagamento devem ser mantidos.");
+    }
+    if (repaymentAction) {
+      const previous = before.pendencia_devolucao;
+      const actor = {id:req.user.id, login:req.user.login, at:new Date().toISOString()};
+      let repayment;
+      if (action === "open_repayment") {
+        if (!before.pago) return await reject(409,"Registre o pagamento antes de abrir a pendência.");
+        if (previous) return await reject(409,"Já existe uma devolução para esta despesa.");
+        const cents = Math.round(body.paidAmount*100) - Math.round(body.correctAmount*100);
+        if (cents <= 0) return await reject(400,"O valor pago deve ser maior que o valor correto.");
+        repayment = {status:"open",driver:body.driver,reason:body.reason,paidAmount:body.paidAmount,
+          correctAmount:body.correctAmount,amount:cents/100,openedBy:actor};
+      } else {
+        if (previous?.status !== "open") return await reject(409,"Não há devolução em aberto.");
+        if (body.receivedDate > today()) return await reject(400,"A data do recebimento não pode estar no futuro.");
+        const paidDay = before.data_pagamento instanceof Date ? before.data_pagamento.toLocaleDateString("en-CA") : before.data_pagamento;
+        if (paidDay && body.receivedDate < paidDay) return await reject(400,"O recebimento não pode ser anterior ao pagamento.");
+        repayment = {...previous,status:"settled",receivedDate:body.receivedDate,method:body.method,
+          note:body.note,settledBy:actor};
+      }
+      after = (await client.query(`UPDATE ${TABLE()} SET pendencia_devolucao=$2::jsonb,revisao=revisao+1
+        WHERE id=$1 RETURNING *`,[before.id,JSON.stringify(repayment)])).rows[0];
+    }
+    if(action==='devolver'){
+      if(before.perfil_autor!=='motorista' || before.conferido_em || before.pago) return await reject(409,'Somente despesas pendentes do motorista podem ser devolvidas.');
+      after=(await client.query(`UPDATE ${TABLE()} SET portal_devolucao=$2,revisao=revisao+1 WHERE id=$1 RETURNING *`,[before.id,body.reason])).rows[0];
+    }
     if (action === "correct_amount") {
       if (Math.round(Number(before.valor)*100) === Math.round(body.amount*100)) return await reject(400,"Informe um valor diferente do atual.");
       after = (await client.query(`UPDATE ${TABLE()} SET valor=$2,revisao=revisao+1 WHERE id=$1 RETURNING *`,[before.id,body.amount])).rows[0];
@@ -337,7 +397,7 @@ async function mutate(req, res, next, action) {
         if ((arlaLiters != null) !== (arlaAmount != null)) return await reject(400,"Informe os litros e o valor do ARLA.");
         if (Math.round((Number(fuelAmount || 0)+Number(arlaAmount || 0))*100)>Math.round(body.amount*100)) return await reject(400,"Combustível e ARLA não podem superar o total da despesa.");
       } else if (body.arlaLiters != null || body.arlaAmount != null) return await reject(400,"ARLA só pode ser informado no abastecimento.");
-      const values = [before?.id || randomUUID(),body.plate,body.amount,body.service,body.note,body.supplier,body.supplierCode ?? null,body.supplierCode == null ? null : body.supplierCompany,req.user.id,req.user.login,body.expenseDate,body.document,body.paid ?? null,body.posted ?? null];
+      const values = [before?.id || body.requestId || randomUUID(),body.plate,body.amount,body.service,body.note,body.supplier,body.supplierCode ?? null,body.supplierCode == null ? null : body.supplierCompany,req.user.id,req.user.login,body.expenseDate,body.document,body.paid ?? null,body.posted ?? null];
       after = (await client.query(action === "create" ? `INSERT INTO ${TABLE()}
         (id,placa,valor,servico,observacao,fornecedor,fornecedor_codigo,fornecedor_empresa,usuario_id,usuario_login,data_despesa,documento,pago,lancado)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *` : `UPDATE ${TABLE()} SET placa=$2,valor=$3,servico=$4,observacao=$5,fornecedor=$6,fornecedor_codigo=$7,fornecedor_empresa=$8,
@@ -384,6 +444,9 @@ async function mutate(req, res, next, action) {
       if (!before.comprovante_foto && (before.justificativa_sem_nota || "").trim().length<10) return await reject(400,"Anexe a nota ou registre a justificativa antes de conferir.");
       after = (await client.query(`UPDATE ${TABLE()} SET conferido_por=$2,conferido_login=$3,conferido_em=NOW(),documento_erp=$4,lancado=$5,revisao=revisao+1 WHERE id=$1 RETURNING *`,[before.id,req.user.id,req.user.login,body.erpDocument ?? before.documento_erp,body.posted ?? before.lancado])).rows[0];
     }
+    if (body.portalTripId || (action === 'edit' && before.viagem_portal_id && before.placa !== body.plate)) {
+      after = (await client.query(`UPDATE ${TABLE()} SET viagem_portal_id=$2 WHERE id=$1 RETURNING *`,[after.id,body.portalTripId || null])).rows[0];
+    }
     if (action === "create" && body.reimbursementExpected !== undefined) {
       const reimbursement = {status:body.reimbursementExpected ? "a_cobrar" : "nao_aplicavel",customer:"",document:"",receivedDate:null,note:""};
       after = (await client.query(`UPDATE ${TABLE()} SET reembolso=$2::jsonb WHERE id=$1 RETURNING *`,[after.id,JSON.stringify(reimbursement)])).rows[0];
@@ -408,12 +471,61 @@ async function mutate(req, res, next, action) {
       after = (await client.query(`UPDATE ${TABLE()} SET documentos_erp=$2::jsonb,documento_erp=$3 WHERE id=$1 RETURNING *`,
         [after.id,JSON.stringify(documents),documents.map(item=>item.number).join(', ')])).rows[0];
     }
+    if (before?.portal_devolucao && ['edit','check'].includes(action)) {
+      after=(await client.query(`UPDATE ${TABLE()} SET portal_devolucao=NULL WHERE id=$1 RETURNING *`,[before.id])).rows[0];
+    }
     await audit(client,req,action,before,action === "correct_amount" ? {...after,justificativa_correcao:body.reason} : after);
     await client.query("COMMIT");
     res.status(action === "create" ? 201 : 200).json(action === "delete" ? {ok:true} : {record:{...record(after),...(reimbursementSync?{reimbursementSync}:{})}});
   } catch (error) {if (client) await client.query("ROLLBACK").catch(()=>{}); next(error);}
   finally {client?.release();}
 }
+manutencaoPlantaoRouter.get('/manutencao-plantao/motoristas-devolucao',canPay,async(req,res,next)=>{
+  const filters=z.object({
+    q:z.string().trim().max(150).default(''),
+    plate:z.string().trim().toUpperCase().regex(/^([A-Z]{3}[0-9][A-Z0-9][0-9]{2})?$/).default('')
+  }).safeParse(req.query);
+  if(!filters.success)return res.status(400).json({error:'Confira o nome e a placa.'});
+  const {q,plate}=filters.data;
+  if(!q&&!plate)return res.json([]);
+  try {
+    const {rows}=await clientPool.query(`
+      WITH drivers AS (
+        SELECT m.codigomot::text AS code, trim(m.nomemot) AS name,
+          EXISTS (SELECT 1 FROM frotas.veiculos v
+            WHERE v.empresavei=m.empresamot AND v.motoristavei=m.codigomot
+              AND $2<>'' AND regexp_replace(upper(v.placavei),'[^A-Z0-9]','','g')=$2
+              AND coalesce(v.situacaovei::text,'')<>'I') AS linked
+        FROM frotas.motoristas m WHERE nullif(trim(m.nomemot),'') IS NOT NULL
+      )
+      SELECT code,name,linked FROM drivers
+      WHERE CASE WHEN $1='' THEN linked ELSE
+        strpos(translate(upper(name),'ÁÀÃÂÉÊÍÓÔÕÚÜÇ','AAAAEEIOOOUUC'),
+          translate(upper($1),'ÁÀÃÂÉÊÍÓÔÕÚÜÇ','AAAAEEIOOOUUC'))>0 OR code=$1 END
+      ORDER BY linked DESC, (code=$1) DESC, name, code LIMIT 8`,[q,plate]);
+    res.set('Cache-Control','no-store').json(rows);
+  } catch(error){next(error);}
+});
+
+const repaymentPath = "/manutencao-plantao/lancamentos/:id/pendencia";
+const repaymentVersion = z.number().int().positive();
+manutencaoPlantaoRouter.post(repaymentPath,canPay,validateBody(z.object({
+  version:repaymentVersion, driver:z.string().trim().min(1).max(150), reason:z.string().trim().min(5).max(500),
+  paidAmount:schema.shape.amount, correctAmount:z.union([z.literal(0),schema.shape.amount])
+}).strict()),(req,res,next)=>mutate(req,res,next,"open_repayment"));
+manutencaoPlantaoRouter.patch(repaymentPath+"/baixa",canPay,validateBody(z.object({
+  version:repaymentVersion, receivedDate:z.iso.date(), method:z.enum(["PIX","Transferência","Dinheiro","Outro"]),
+  note:z.string().trim().max(500).optional()
+}).strict()),(req,res,next)=>mutate(req,res,next,"settle_repayment"));
+manutencaoPlantaoRouter.get("/manutencao-plantao/pendencias-devolucao",canPay,async(_req,res,next)=>{
+  try {
+    const {rows} = await pool.query(`SELECT count(*)::int AS total FROM ${TABLE()}
+      WHERE excluido_em IS NULL AND pendencia_devolucao->>'status'='open'`);
+    res.set("Cache-Control","no-store").json(rows[0]);
+  } catch(error) { next(error); }
+});
+manutencaoPlantaoRouter.patch('/manutencao-plantao/conferencia/:id/devolver',canReview,
+  validateBody(z.object({version:z.number().int().positive(),reason:z.string().trim().min(5).max(300)}).strict()),(req,res,next)=>mutate(req,res,next,'devolver'));
 manutencaoPlantaoRouter.post("/manutencao-plantao/lancamentos",canRegister,validateBody(schema),(req,res,next)=>mutate(req,res,next,"create"));
 for (const path of ["lancamentos","conferencia"]) {
   manutencaoPlantaoRouter.patch(`/manutencao-plantao/${path}/:id/corrigir-valor`,canRead,validateBody(z.object({version:z.number().int().positive(),amount:schema.shape.amount,reason:z.string().trim().min(5).max(500)}).strict()),(req,res,next)=>mutate(req,res,next,"correct_amount"));
@@ -426,6 +538,7 @@ for (const path of ["lancamentos","conferencia"]) {
     try {
       const {rows} = await pool.query(`SELECT usuario_id,comprovante_foto,painel_foto,bomba_foto FROM ${TABLE()} WHERE id=$1 AND excluido_em IS NULL`,[req.params.id]);
       if (!rows[0]) return res.status(404).json({error:"Lançamento não encontrado."});
+      if (isExpenseDriver(req.user) && String(rows[0].usuario_id) !== String(req.user.id)) return res.status(403).json({error:"Acesso restrito aos seus lançamentos."});
       res.set("Cache-Control","no-store").json({receipt:rows[0].comprovante_foto,photos:{odometer:rows[0].painel_foto,pump:rows[0].bomba_foto,invoice:rows[0].comprovante_foto}});
     } catch(error) {next(error);}
   });
@@ -434,6 +547,7 @@ for (const path of ["lancamentos","conferencia"]) {
     try {
       const {rows} = await pool.query(`SELECT usuario_id FROM ${TABLE()} WHERE id=$1`,[req.params.id]);
       if (!rows[0]) return res.status(404).json({error:"Lançamento não encontrado."});
+      if (isExpenseDriver(req.user) && String(rows[0].usuario_id) !== String(req.user.id)) return res.status(403).json({error:"Acesso restrito aos seus lançamentos."});
       const history = await pool.query(`SELECT evento, usuario_login, ocorrido_em, antes, depois FROM ${historyTable()} WHERE lancamento_id=$1 ORDER BY ocorrido_em DESC,id DESC`,[req.params.id]);
       res.json({history:history.rows});
     } catch(error) {next(error);}

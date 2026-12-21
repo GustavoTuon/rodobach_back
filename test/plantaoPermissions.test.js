@@ -107,7 +107,7 @@ test("cadastro de custos lista todos os autores, conferência exige permissão p
  assert.equal((await request(app(driver)).get("/manutencao-plantao/lancamentos?usuario_id=43")).status,200);
  assert.match(query.mock.calls[0].arguments[0],/WHERE excluido_em IS NULL/);
  assert.doesNotMatch(query.mock.calls[0].arguments[0],/WHERE usuario_id/);
- assert.equal(query.mock.calls[0].arguments[1],undefined);
+ assert.deepEqual(query.mock.calls[0].arguments[1],[null]);
  assert.equal((await request(app(reviewer)).get("/manutencao-plantao/conferencia")).status,200);
 });
 test("cadastro consulta comprovante e histórico de outro autor sem liberar usuários sem acesso",async t=>{
@@ -327,4 +327,63 @@ test('sem veiculo exige escolha explicita e restringe tipos e perfil',async t=>{
  }
  await request(app({...driver,expenseProfile:'motorista'})).post('/manutencao-plantao/lancamentos').send(body).expect(403);
  assert.ok(writes.some(w=>w.sql.includes('historico')&&JSON.parse(w.params[5]).placa===''));
+});
+
+
+test('devolução preserva pagamento, audita abertura e baixa e impede duplicidade',async t=>{
+  const path='/manutencao-plantao/lancamentos/'+id+'/pendencia';
+  const finance={id:47,login:'financeiro',permissions:{'pagamento-despesas':true}};
+  const admin={id:48,login:'admin',admin:true,permissions:{}};
+  const body={version:1,driver:'Motorista teste',paidAmount:500.1,correctAmount:350.09,reason:'Pago a mais'};
+  const receipt={version:2,receivedDate:'2026-01-03',method:'PIX'};
+  let row={id,revisao:1,pago:false,valor:'350.09',data_pagamento:'2026-01-02',forma_pagamento_nome:'PIX'};
+  const history=[];
+  t.mock.method(pool,'connect',async()=>({release(){},async query(sql,params){
+    if(sql.includes('SET pendencia_devolucao=')){
+      assert.doesNotMatch(sql,/\b(valor|data_pagamento|pago)\s*=/);
+      row={...row,revisao:row.revisao+1,pendencia_devolucao:JSON.parse(params[1])};
+    }
+    if(sql.includes('INSERT INTO') && sql.includes('historico'))history.push(params);
+    return {rows:[row]};
+  }}));
+  for(const user of [driver,reviewer,{...finance,readOnly:true},{...finance,expenseProfile:'motorista'}]){
+    await request(app(user)).post(path).send(body).expect(403);
+    await request(app(user)).patch(path+'/baixa').send(receipt).expect(403);
+  }
+  const client=request(app(finance));
+  await client.post(path).send(body).expect(409);
+  row.pago=true;
+  await client.post(path).send({...body,correctAmount:510}).expect(400);
+  const opened=await client.post(path).send(body).expect(200);
+  assert.equal(opened.body.record.repayment.amount,150.01);
+  assert.equal(opened.body.record.repayment.openedBy.login,finance.login);
+  await client.post(path).send({...body,version:2}).expect(409);
+  await client.patch(path+'/baixa').send({...receipt,version:1}).expect(409);
+  await client.patch(path+'/baixa').send({...receipt,receivedDate:'2026-01-01'}).expect(400);
+  await client.patch(path+'/baixa').send({...receipt,receivedDate:'2999-01-01'}).expect(400);
+  const closed=await request(app(admin)).patch(path+'/baixa').send(receipt).expect(200);
+  assert.equal(closed.body.record.repayment.settledBy.login,admin.login);
+  assert.equal(closed.body.record.repayment.openedBy.login,finance.login);
+  assert.equal(closed.body.record.amount,350.09);
+  assert.equal(closed.body.record.paid,true);
+  await client.patch(path+'/baixa').send({...receipt,version:3}).expect(409);
+  assert.deepEqual(history.map(h=>[h[1],h[3]]),[['open_repayment','financeiro'],['settle_repayment','admin']]);
+  assert.equal(JSON.parse(history[1][4]).pendencia_devolucao.status,'open');
+  assert.equal(JSON.parse(history[1][5]).pendencia_devolucao.status,'settled');
+});
+
+
+test('consulta de motoristas para devolução exige acesso financeiro e limita os dados',async t=>{
+  const path='/manutencao-plantao/motoristas-devolucao';
+  const query=t.mock.method(clientPool,'query',async()=>({rows:[{name:'Teste',code:'1',linked:true}]}));
+  const finance=request(app({permissions:{'pagamento-despesas':true}}));
+  await request(app(reviewer)).get(path).query({q:'Teste'}).expect(403);
+  await finance.get(path).query({plate:'invalida'}).expect(400);
+  await finance.get(path).expect(200,[]);
+  await finance.get(path).query({plate:'lxg1j87',q:' teste '}).expect(200);
+  assert.equal(query.mock.calls.length,1);
+  const [sql,params]=query.mock.calls[0].arguments;
+  assert.deepEqual(params,['teste','LXG1J87']);
+  assert.match(sql,/SELECT code,name,linked FROM drivers/);
+  assert.match(sql,/ORDER BY linked DESC/);
 });

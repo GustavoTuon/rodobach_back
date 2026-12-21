@@ -191,9 +191,21 @@ A migração `059_usuarios_motorista_telemetria.sql` adiciona os perfis Colabora
 Motorista ao cadastro de usuários. Contas existentes continuam como Colaborador.
 O administrador vincula cada conta de motorista ao identificador enviado nas
 mensagens da telemetria; o código interno de `rodobach.motoristas` não é equivalente.
-Cada identificador pode pertencer a uma única conta. Não são criadas contas ou
-senhas automaticamente. Motoristas não podem ter acesso de administrador ou
-conferência neste perfil.
+Cada identificador pode pertencer a uma única conta. Em Usuários → Acesso dos
+motoristas, o administrador consulta os nomes e IDs já importados da Trucks nas
+mensagens de telemetria, seleciona os motoristas e define a senha inicial.
+O cadastro gera `primeiro.ultimo` sem acentos, com sufixo numérico em colisões.
+Contas já vinculadas são preservadas, sem redefinir senha. Não há sincronização
+automática de admissão/desligamento: o administrador controla a ativação.
+
+Antes de publicar o backend, execute `node scripts/apply-driver-onboarding.mjs`
+para aplicar e registrar `097_motoristas_primeiro_acesso.sql`. A senha inicial
+exige troca no primeiro acesso; até lá a API libera apenas a sessão e a troca de
+senha. A troca invalida o token anterior. Não registre nem distribua a senha em
+relatórios. O perfil Motorista acessa Minha viagem e os custos do Plantão, inclusive
+quando outras permissões estiverem gravadas na conta. Listagem, comprovantes e
+histórico ficam restritos ao próprio autor. A consulta usa a integração existente
+com o banco de telemetria; não cria uma chamada direta nova à API Trucks.
 
 A placa acompanha a identificação mais recente na telemetria, desde que o veículo
 ainda tenha esse motorista, sem vínculos simultâneos conflitantes e com identificação

@@ -1,0 +1,6 @@
+# Migration checksums must be identical in Windows worktrees and Linux containers.
+sql/097_motoristas_primeiro_acesso.sql text eol=lf
+sql/098_viagem_itinerario.sql text eol=lf
+sql/099_portal_motorista.sql text eol=lf
+sql/100_portal_paradas.sql text eol=lf
+sql/101_pendencia_devolucao.sql text eol=lf

@@ -7,13 +7,15 @@ const identityKey=item=>JSON.stringify([item.company,item.series,item.number,ite
 export const expenseErpDocumentsOf=row=>row.documentos_erp?.length ? row.documentos_erp : row.documento_erp ? [{legacy:true,number:row.documento_erp}] : [];
 
 // Same accounts-payable source used by the financial screen; no ERP writes.
-const documentSelect=`
+const documentSelect=(plateParam,allocationFilter)=>`
     SELECT pag.empresapag::text AS company, pag.seriepag::text AS series,
       pag.duplicatapag::text AS number, pag.parcelapag::text AS installment, pag.fornecedorpag::text AS "supplierCode",
       pag.documentopag::text AS document, pag.dataemissaopag AS date,
-      pag.valorduplicatapag AS amount, vehicle.plate,
+      COALESCE(allocation.amount,pag.valorduplicatapag) AS amount, vehicle.plate,
+      pag.valorduplicatapag AS "documentAmount", allocation.centers AS "allocationCenters",
       CASE WHEN NULLIF(TRIM(pag.veiculopag::text),'') IS NULL
-        THEN 'invoice' ELSE 'financial' END AS "plateSource",
+        THEN CASE WHEN allocation.plate IS NOT NULL THEN 'allocation' ELSE 'invoice' END
+        ELSE 'financial' END AS "plateSource",
       NULLIF(TRIM(pag.veiculopag::text),'') AS "financialPlate",
       NULLIF(TRIM(nf.veiculonfe::text),'') AS "invoicePlate",
       COALESCE(NULLIF(TRIM(pag.veiculopag::text),'') IS NOT NULL
@@ -25,8 +27,28 @@ const documentSelect=`
     LEFT JOIN compras.notasfiscaisentrada nf
       ON nf.empresanfe=pag.empresapag AND nf.serienfe=pag.seriepag
       AND nf.codigonfe=pag.duplicatapag AND nf.fornecedornfe=pag.fornecedorpag
+    -- One amount per vehicle and payable installment, even with several financial accounts.
+    LEFT JOIN (
+      SELECT r.empresaprt,r.serieprt,r.duplicataprt,r.parcelaprt,r.fornecedorprt,cc.plate,
+        SUM(r.valorrateioprt) AS amount, string_agg(DISTINCT r.centrocustoprt::text, ', ') AS centers
+      FROM financeiro.pagarrateios r
+      JOIN (
+        -- Count all companies before filtering by plate. Only unique centers can be shared.
+        SELECT c.codigoccs,c.empresaccs,count(*) OVER (PARTITION BY c.codigoccs) AS matches,
+          replace(substring(upper(trim(c.nomeccs)) FROM
+            '^VE[IÍ]CULO[[:space:]]+([A-Z]{3}-?[0-9][A-Z0-9][0-9]{2})$'),'-','') AS plate
+        FROM financeiro.centroscustos c
+      ) cc ON cc.codigoccs=r.centrocustoprt AND (cc.empresaccs=r.empresaprt OR cc.matches=1)
+      -- A search without a vehicle must still exclude every assigned document.
+      WHERE cc.plate IS NOT NULL AND (${plateParam}::text='' OR cc.plate=${plateParam})
+        AND ${allocationFilter}
+      GROUP BY r.duplicataprt,r.serieprt,r.parcelaprt,r.fornecedorprt,r.empresaprt,cc.plate
+    ) allocation ON allocation.empresaprt=pag.empresapag AND allocation.serieprt=pag.seriepag
+      AND allocation.duplicataprt=pag.duplicatapag AND allocation.parcelaprt=pag.parcelapag
+      AND allocation.fornecedorprt=pag.fornecedorpag
+      AND NULLIF(trim(pag.veiculopag::text),'') IS NULL AND NULLIF(trim(nf.veiculonfe::text),'') IS NULL
     CROSS JOIN LATERAL (
-      SELECT COALESCE(NULLIF(TRIM(pag.veiculopag::text),''),nf.veiculonfe::text) AS plate
+      SELECT COALESCE(NULLIF(TRIM(pag.veiculopag::text),''),NULLIF(TRIM(nf.veiculonfe::text),''),allocation.plate) AS plate
     ) vehicle
     LEFT JOIN LATERAL (
       SELECT fantasiafor,nomefor FROM gerais.fornecedores
@@ -34,8 +56,13 @@ const documentSelect=`
       ORDER BY (empresafor=pag.empresapag) DESC,empresafor LIMIT 1
     ) forn ON TRUE`;
 
+// Use the same bound parameters as the outer search and the exact link validation.
+const searchSelect=documentSelect('$2', "($3::text='' OR upper(trim(r.serieprt::text))=upper($3))");
+const linkSelect=documentSelect('$6', `r.empresaprt::text=$1 AND r.serieprt::text=$2 AND r.duplicataprt::text=$3
+          AND r.parcelaprt::text=$4 AND r.fornecedorprt::text=$5`);
+
 export async function searchExpenseErpDocuments({q='',plate,series=''}) {
-  const {rows} = await clientPool.query(`${documentSelect}
+  const {rows} = await clientPool.query(`${searchSelect}
     WHERE COALESCE(regexp_replace(upper(vehicle.plate),'[^A-Z0-9]','','g'),'')=$2
       AND ($3::text='' OR upper(trim(pag.seriepag::text))=upper($3))
       AND (pag.duplicatapag::text ILIKE '%' || $1 || '%'
@@ -64,7 +91,7 @@ export async function resolveExpenseErpDocuments(documents, before) {
       resolved.push(item);
       continue;
     }
-    const {rows}=await clientPool.query(`${documentSelect}
+    const {rows}=await clientPool.query(`${linkSelect}
       WHERE pag.empresapag::text=$1 AND pag.seriepag::text=$2 AND pag.duplicatapag::text=$3
         AND pag.parcelapag::text=$4 AND pag.fornecedorpag::text=$5
         AND COALESCE(regexp_replace(upper(vehicle.plate),'[^A-Z0-9]','','g'),'')=$6`,

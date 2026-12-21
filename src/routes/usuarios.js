@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { driverLogin } from "../services/driverProvisioning.js";
 import bcrypt from "bcryptjs";
 import express from "express";
 import { tableName } from "../config.js";
@@ -83,8 +85,8 @@ usuariosRouter.post("/usuarios", requireAdmin, validateBody(createUserSchema), v
          perm_custos_veiculos, perm_manutencoes_veiculos, perm_clientes, perm_clientes_lucro,
          perm_status_carga, perm_pneus, perm_multas_frota, perm_settings, perm_manutencao, perm_automacoes_n8n,
          perm_folgas_motoristas, perm_trafegus, perm_oportunidades_retorno, perm_consulta_nfe,
-         perm_manutencao_posicoes, perm_controle_canhotos, perm_aprovar_viagens, ${EXTRA_PERMISSION_COLUMNS.join(", ")}, perfil_despesas, telemetria_motorista_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,${EXTRA_PERMISSION_COLUMNS.map((_,index) => `$${34+index}`).join(",")},$${34+EXTRA_PERMISSION_COLUMNS.length},$${35+EXTRA_PERMISSION_COLUMNS.length})
+         perm_manutencao_posicoes, perm_controle_canhotos, perm_aprovar_viagens, ${EXTRA_PERMISSION_COLUMNS.join(", ")}, perfil_despesas, telemetria_motorista_id, trocar_senha)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,${EXTRA_PERMISSION_COLUMNS.map((_,index) => `$${34+index}`).join(",")},$${34+EXTRA_PERMISSION_COLUMNS.length},$${35+EXTRA_PERMISSION_COLUMNS.length},($${34+EXTRA_PERMISSION_COLUMNS.length} IN ('motorista','terceiro')))
        RETURNING ${COLS_RETORNO}`,
       [
         String(login).trim().toLowerCase(), hash, email || null, numero || null,
@@ -167,6 +169,7 @@ usuariosRouter.put("/usuarios/:id", requireAdmin, validateBody(updateUserSchema)
       vals.push(String(body.login).trim().toLowerCase());
     }
     if (body.senha) {
+      sets.push("trocar_senha = (perfil_despesas IN ('motorista','terceiro'))");
       sets.push(`senha = $${i++}`);
       vals.push(await bcrypt.hash(String(body.senha), 10));
     }
@@ -226,4 +229,33 @@ usuariosRouter.delete("/usuarios/:id", requireAdmin, async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+// Explicit selection, one transaction, never reset an existing driver's password.
+usuariosRouter.post("/usuarios/importar-motoristas", requireAdmin, validateBody(z.object({
+  driverIds:z.array(z.string().regex(/^[1-9][0-9]{0,18}$/)).min(1).max(500),
+  initialPassword:z.string().min(8).max(72).refine(value=>Buffer.byteLength(value,"utf8")<=72),
+}).strict()), async(req,res,next)=>{
+  let client;
+  try {
+    const telemetry=await telemetryDrivers();
+    const ids=[...new Set(req.body.driverIds)];
+    const selected=ids.map(id=>telemetry.find(row=>row.id===id));
+    if(selected.some(row=>!row?.nome?.trim())) return res.status(400).json({error:"Selecione motoristas com nome na telemetria."});
+    const hash=await bcrypt.hash(req.body.initialPassword,10);
+    client=await pool.connect(); await client.query("BEGIN");
+    await client.query(`LOCK TABLE ${tableName("usuarios")} IN SHARE ROW EXCLUSIVE MODE`);
+    const {rows:existing}=await client.query(`SELECT login,telemetria_motorista_id FROM ${tableName("usuarios")}`);
+    const occupied=new Set(existing.map(row=>row.login.toLowerCase()));
+    const linked=new Set(existing.map(row=>row.telemetria_motorista_id));
+    const created=[], skipped=[];
+    for(const row of selected) {
+      if(linked.has(row.id)) {skipped.push(row.id);continue;}
+      const login=driverLogin(row.nome,occupied);
+      await client.query(`INSERT INTO ${tableName("usuarios")} (login,senha,admin,ativo,perfil_despesas,telemetria_motorista_id,perm_manutencao_plantao,perm_conferencia_manutencao,trocar_senha) VALUES ($1,$2,false,true,'motorista',$3,true,false,true)`,[login,hash,row.id]);
+      created.push({id:row.id,nome:row.nome,login}); linked.add(row.id);
+    }
+    await client.query("COMMIT"); res.status(201).json({created,skipped});
+  } catch(error) {if(client) await client.query("ROLLBACK");next(error);}
+  finally {client?.release();}
 });

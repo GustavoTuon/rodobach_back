@@ -1,3 +1,4 @@
+import {assignPortal} from '../services/portalStops.js';
 import {applyCargasListPeriod} from '../services/cargasListPeriod.js';
 import { acompanhamentoRouter, saveForecast, saveTripForecasts, forecastAlert, forecastFilter } from '../services/cargasAcompanhamento.js';
 import { createAsyncCache } from "../services/asyncCache.js";
@@ -32,6 +33,24 @@ const VIAGENS = () => tableName("viagens_v2");
 const VINCULOS = () => tableName("viagem_cargas_v2");
 const ROTAS = () => tableName("carga_rotas_v2");
 const DOCUMENTOS = () => tableName("carga_documentos_v2");
+
+// Lightweight operational queue: no ERP or financial enrichment on polling.
+cargasViagensV2Router.get('/cargas-viagens-v2/pendencias-cte', async (_req, res, next) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT v.id::text, v.numero_viagem AS numero, v.placa_veiculo AS placa,
+        v.criado_em AS "criadoEm", string_agg(DISTINCT c.cliente, ', ') AS clientes,
+        COUNT(*)::int AS "cargasPendentes", COUNT(*) OVER()::int AS total
+      FROM ${VIAGENS()} v
+      JOIN ${VINCULOS()} vc ON vc.viagem_id=v.id
+      JOIN ${CARGAS()} c ON c.id=vc.carga_id
+      WHERE v.situacao='aguardando_cte' AND c.status='aguardando_cte'
+        AND NOT COALESCE(c.bonificacao, false)
+      GROUP BY v.id
+      ORDER BY v.criado_em ASC, v.id ASC LIMIT 30`);
+    res.json({ total: rows[0]?.total || 0, items: rows.map(({ total, ...item }) => item) });
+  } catch (error) { next(error); }
+});
 
 const EMPTY_FINANCIAL = Object.freeze({
   status: "sem_cte",
@@ -216,6 +235,7 @@ function mapViagem(row) {
   return {
     id: Number(row.id),
     numero: row.numero_viagem,
+    portalUserId: row.motorista_usuario_id ?? null,
     itinerario: row.itinerario || [],
     acompanhamento: row.acompanhamento || {},
     previsao: row.acompanhamento?.previsao || null,
@@ -1119,6 +1139,7 @@ cargasViagensV2Router.post("/cargas-viagens-v2/viagens", async (req, res, next) 
         THEN 'em_transito' ELSE 'aguardando_cte' END,
         atualizado_por_id=$2,atualizado_por_login=$3,atualizado_em=NOW() WHERE id=$1`, [cargaId, user.id, user.login]);
     }
+    await assignPortal(client,id,input,user.id);
     await syncViagemStatus(client, id);
     await client.query("COMMIT");
     const saved = await pool.query(`${viagemSelect()} WHERE v.id=$1`, [id]);
@@ -1138,11 +1159,12 @@ cargasViagensV2Router.put("/cargas-viagens-v2/viagens/:id", async (req, res, nex
     const user = auditUser(req.user);
     const docs = input.docs || {};
     await client.query("BEGIN");
-    const current = await client.query(`SELECT id FROM ${VIAGENS()} WHERE id=$1 FOR UPDATE`, [viagemId]);
+    const current = await client.query(`SELECT id,motorista_usuario_id,motorista,placa_veiculo,tipo_propriedade FROM ${VIAGENS()} WHERE id=$1 FOR UPDATE`, [viagemId]);
     if (!current.rowCount) {
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "Viagem nao encontrada." });
     }
+    await assignPortal(client,viagemId,input,user.id,current.rows[0]);
     await saveTripForecasts(client,viagemId,input,user);
     const allowed = await client.query(
       `SELECT c.id FROM ${CARGAS()} c
@@ -1205,7 +1227,7 @@ cargasViagensV2Router.delete("/cargas-viagens-v2/viagens/:id", async (req, res, 
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const current = await client.query(`SELECT id FROM ${VIAGENS()} WHERE id=$1 FOR UPDATE`, [req.params.id]);
+    const current = await client.query(`SELECT id,motorista_usuario_id,motorista,placa_veiculo,tipo_propriedade FROM ${VIAGENS()} WHERE id=$1 FOR UPDATE`, [req.params.id]);
     if (!current.rowCount) {
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "Viagem nao encontrada." });
