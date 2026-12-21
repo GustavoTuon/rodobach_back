@@ -12,7 +12,7 @@ test('busca coincidências por placa, valor e fornecedor nas últimas 72 horas, 
   assert.equal(response.status,200);assert.equal(response.body.matches[0].amount,100);
   const [sql,params]=query.mock.calls[0].arguments;
   assert.match(sql,/criado_em >= NOW\(\)-INTERVAL '3 days'/);assert.match(sql,/excluido_em IS NULL/);assert.match(sql,/id<>\$4/);
-  assert.doesNotMatch(sql,/servico\s*=/);assert.deepEqual(params,['ABC1234',100,'Oficina',id]);
+  assert.doesNotMatch(sql,/servico\s*=/);assert.deepEqual(params,['ABC1234',100,'Oficina',id,null]);
 });
 test('rejeita consulta sem permissão e parâmetros inválidos antes de ler os dados',async t=>{
   const query=t.mock.method(pool,'query',async()=>({rows:[]}));

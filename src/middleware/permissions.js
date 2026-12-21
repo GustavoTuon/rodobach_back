@@ -1,4 +1,5 @@
 const ROUTE_PERMISSIONS = [
+  [/^\/minha-viagem(?:\/|$)/, "minha-viagem"],
   [/^\/frota\/colaboradores(?:\/|$)/, "colaboradores"],
   [/^\/notas(?:\/|$)/, "bloco-notas"],
   [/^\/financeiro\/painel-faturamento(?:\/|$)/, "faturamento-diario"],
@@ -56,6 +57,11 @@ const ROUTE_PERMISSIONS = [
 
 export function requirePermission(permission) {
   return (req, res, next) => {
+    if (["motorista", "terceiro"].includes(req.user?.expenseProfile)) {
+      const requested = Array.isArray(permission) ? permission : [permission];
+      const allowed = req.user.expenseProfile === "motorista" ? ["manutencao-plantao", "minha-viagem"] : ["minha-viagem"];
+      if (!requested.some(key => allowed.includes(key))) return res.status(403).json({error:"Sem acesso a esta operação."});
+    }
     const permissions = Array.isArray(permission) ? permission : [permission];
     const explicitPermissions = new Set(["folgas-motoristas", "status-carga", "automacoes-n8n"]);
     if (!permissions.some((key) =>
