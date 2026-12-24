@@ -50,6 +50,7 @@ test('sem veiculo persiste, edita, lista e audita sem placa ficticia', {skip:pro
       await client.query(await fs.readFile(new URL('../sql/080_despesa_pneu_vinculado.sql',import.meta.url),'utf8'));
       await client.query(await fs.readFile(new URL('../sql/081_despesa_documento_erp.sql',import.meta.url),'utf8'));
       await client.query(await fs.readFile(new URL('../sql/094_despesa_documentos_erp.sql',import.meta.url),'utf8'));
+      await client.query(await fs.readFile(new URL('../sql/102_despesa_subtipo.sql',import.meta.url),'utf8'));
       assert.equal((await client.query('SELECT data_despesa::text AS dia FROM manutencao_plantao')).rows[0].dia,'2026-09-30');
       await client.query('COMMIT');
     } catch(error) {await client.query('ROLLBACK');throw error;} finally {client.release();}

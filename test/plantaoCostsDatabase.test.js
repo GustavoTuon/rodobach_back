@@ -47,6 +47,7 @@ test('controle de custos: concorrência, autoria, edição, exclusão, auditoria
       await client.query(await fs.readFile(new URL('../sql/074_plantao_documento_pneu_viagem.sql',import.meta.url),'utf8'));
       await client.query(await fs.readFile(new URL('../sql/076_plantao_dados_pagamento.sql',import.meta.url),'utf8'));
       await client.query(await fs.readFile(new URL('../sql/078_plantao_reembolso.sql',import.meta.url),'utf8'));
+      await client.query(await fs.readFile(new URL('../sql/102_despesa_subtipo.sql',import.meta.url),'utf8'));
       assert.equal((await client.query('SELECT data_despesa::text AS dia FROM manutencao_plantao')).rows[0].dia,'2026-09-30');
       await client.query('COMMIT');
     } catch(error) {await client.query('ROLLBACK');throw error;} finally {client.release();}
