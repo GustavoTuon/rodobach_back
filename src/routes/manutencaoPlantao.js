@@ -1,3 +1,4 @@
+import {resolveExpenseSubtype} from '../services/expenseSubtype.js';
 import {reimbursementReceipts,reimbursementList} from '../services/expenseReimbursementReceipts.js';
 import {searchExpenseErpDocuments,expenseErpDocumentsSchema,expenseErpDocumentsOf,resolveExpenseErpDocuments} from '../services/expenseErpDocuments.js';
 import { reimbursementSchema, validateReimbursement } from '../services/expenseReimbursement.js';
@@ -19,7 +20,7 @@ import { expenseAccess, isExpenseDriver, requireExpensePlate } from "../services
 
 export const manutencaoPlantaoRouter = express.Router();
 const TABLE = () => tableName("manutencao_plantao");
-const LIST_COLUMNS = `id,placa,portal_devolucao,pendencia_devolucao,valor,servico,observacao,fornecedor,fornecedor_codigo,fornecedor_empresa,
+const LIST_COLUMNS = `id,placa,portal_devolucao,pendencia_devolucao,valor,servico,subtipo,observacao,fornecedor,fornecedor_codigo,fornecedor_empresa,
   viagem_portal_id,(SELECT numero_viagem FROM ${tableName('viagens_v2')} portal_v WHERE portal_v.id=viagem_portal_id) AS viagem_portal_numero,
   usuario_id,usuario_login,data_despesa,documento,documento_erp,documentos_erp,revisao,criado_em,conferido_em,conferido_login,forma_pagamento_codigo,forma_pagamento_empresa,forma_pagamento_nome,descarga,tipo_documento,numero_fogo,viagem_despesa,dados_pagamento,
   pneu_vinculado,reembolso,hora_despesa,perfil_autor,justificativa_sem_nota,pago,lancado,data_pagamento,origem,litros,hodometro,local_despesa,combustivel_tipo,cliente_nota,hodometro_telemetria_em,(comprovante_foto IS NOT NULL) AS tem_comprovante,(painel_foto IS NOT NULL) AS tem_painel,(bomba_foto IS NOT NULL) AS tem_bomba,valor_combustivel,arla_litros,arla_valor`;
@@ -77,6 +78,7 @@ const schema = z.object({
   plate: z.union([z.literal(""),z.string().regex(/^[A-Z]{3}\d[A-Z0-9]\d{2}$/)]),
   amount: z.number().positive().max(999999.99).refine(v => Math.abs(v * 100 - Math.round(v * 100)) < 0.00001),
   service: z.enum(["Borracharia", "Mecânica", "Elétrica", "Outros", "Abastecimento", "Manutenção", "Descarga"]),
+  subtype: z.string().trim().max(80).optional(),
   note: z.string().trim().max(300).default(""),
   supplier: z.string().trim().max(120).default(""),
   supplierCode: z.union([z.string().max(30), z.number()]).nullable().optional(),
@@ -105,7 +107,7 @@ function record(row) {
     arlaAmount: row.arla_valor == null ? null : Number(row.arla_valor),
     fuelAmount: row.valor_combustivel == null ? null : Number(row.valor_combustivel),
     photoKinds: {odometer:Boolean(row.painel_foto || row.tem_painel),pump:Boolean(row.bomba_foto || row.tem_bomba),invoice:Boolean(row.comprovante_foto || row.tem_comprovante)},
-    location: row.local_despesa, hasReceipt: Boolean(row.comprovante_foto || row.tem_comprovante || row.painel_foto || row.tem_painel || row.bomba_foto || row.tem_bomba), id: row.id, plate: row.placa, withoutVehicle: !row.placa, amount: Number(row.valor), service: row.servico,
+    location: row.local_despesa, hasReceipt: Boolean(row.comprovante_foto || row.tem_comprovante || row.painel_foto || row.tem_painel || row.bomba_foto || row.tem_bomba), id: row.id, plate: row.placa, withoutVehicle: !row.placa, amount: Number(row.valor), service: row.servico, subtype: row.subtipo || '',
     note: row.observacao, supplier: row.fornecedor, supplierCode: row.fornecedor_codigo,
     supplierCompany: row.fornecedor_empresa, authorId: row.usuario_id, author: row.usuario_login,
     expenseDate: row.data_despesa instanceof Date ? row.data_despesa.toLocaleDateString("en-CA") : row.data_despesa,
@@ -351,6 +353,7 @@ async function mutate(req, res, next, action) {
       after = (await client.query(`UPDATE ${TABLE()} SET valor=$2,revisao=revisao+1 WHERE id=$1 RETURNING *`,[before.id,body.amount])).rows[0];
     }
     if (["create","edit"].includes(action)) {
+      const subtype = resolveExpenseSubtype(body,before);
       const tire = await resolveExpenseTire(body,before);
       if (!body.supplier.trim()) return await reject(400,"Informe o fornecedor, mesmo que não esteja cadastrado.");
       const documentType = body.documentType ?? before?.tipo_documento;
@@ -383,7 +386,7 @@ async function mutate(req, res, next, action) {
       const liters = body.liters === undefined ? before?.litros : body.liters;
       const odometer = body.withoutVehicle ? null : body.odometer === undefined ? before?.hodometro : body.odometer;
       if (source === "motorista" && body.service === "Abastecimento" && (!(Number(liters) > 0) || odometer == null)) return await reject(400,"Informe os litros e o hodômetro do abastecimento.");
-      if (source === "motorista" && body.service === "Outros" && !body.note) return await reject(400,"Descreva a despesa para a conferência.");
+      if (!subtype && !body.note && ((source === "motorista" && body.service === "Outros") || (body.subtype !== undefined && ['Outros','Manutenção'].includes(body.service)))) return await reject(400,"Descreva a despesa para a conferência.");
       const duplicate = await client.query(`SELECT id,(criado_em >= NOW()-INTERVAL '3 days' AND criado_em <= NOW() AND placa=$2 AND valor=$3 AND lower(trim(fornecedor))=lower(trim($6))) AS recent_match FROM ${TABLE()} WHERE excluido_em IS NULL AND ($1::uuid IS NULL OR id <> $1) AND (
         (placa=$2 AND valor=$3 AND data_despesa=$4::date AND servico=$5 AND lower(trim(fornecedor))=lower(trim($6)) AND (servico<>'Descarga' OR descarga @> $8::jsonb))
         OR ($7 <> '' AND $6 <> '' AND lower(trim(fornecedor))=lower(trim($6)) AND regexp_replace(upper(documento), '[^A-Z0-9]', '', 'g')=regexp_replace(upper($7), '[^A-Z0-9]', '', 'g'))
@@ -397,11 +400,11 @@ async function mutate(req, res, next, action) {
         if ((arlaLiters != null) !== (arlaAmount != null)) return await reject(400,"Informe os litros e o valor do ARLA.");
         if (Math.round((Number(fuelAmount || 0)+Number(arlaAmount || 0))*100)>Math.round(body.amount*100)) return await reject(400,"Combustível e ARLA não podem superar o total da despesa.");
       } else if (body.arlaLiters != null || body.arlaAmount != null) return await reject(400,"ARLA só pode ser informado no abastecimento.");
-      const values = [before?.id || body.requestId || randomUUID(),body.plate,body.amount,body.service,body.note,body.supplier,body.supplierCode ?? null,body.supplierCode == null ? null : body.supplierCompany,req.user.id,req.user.login,body.expenseDate,body.document,body.paid ?? null,body.posted ?? null];
+      const values = [before?.id || body.requestId || randomUUID(),body.plate,body.amount,body.service,body.note,body.supplier,body.supplierCode ?? null,body.supplierCode == null ? null : body.supplierCompany,req.user.id,req.user.login,body.expenseDate,body.document,body.paid ?? null,body.posted ?? null,subtype];
       after = (await client.query(action === "create" ? `INSERT INTO ${TABLE()}
-        (id,placa,valor,servico,observacao,fornecedor,fornecedor_codigo,fornecedor_empresa,usuario_id,usuario_login,data_despesa,documento,pago,lancado)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *` : `UPDATE ${TABLE()} SET placa=$2,valor=$3,servico=$4,observacao=$5,fornecedor=$6,fornecedor_codigo=$7,fornecedor_empresa=$8,
-        data_despesa=$9,documento=$10,pago=$11,lancado=$12,revisao=revisao+1 WHERE id=$1 RETURNING *`,action === "create" ? values : [...values.slice(0,8),body.expenseDate,body.document,body.paid === undefined ? before.pago : body.paid,body.posted === undefined ? before.lancado : body.posted])).rows[0];
+        (id,placa,valor,servico,observacao,fornecedor,fornecedor_codigo,fornecedor_empresa,usuario_id,usuario_login,data_despesa,documento,pago,lancado,subtipo)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *` : `UPDATE ${TABLE()} SET placa=$2,valor=$3,servico=$4,observacao=$5,fornecedor=$6,fornecedor_codigo=$7,fornecedor_empresa=$8,
+        data_despesa=$9,documento=$10,pago=$11,lancado=$12,subtipo=$13,revisao=revisao+1 WHERE id=$1 RETURNING *`,action === "create" ? values : [...values.slice(0,8),body.expenseDate,body.document,body.paid === undefined ? before.pago : body.paid,body.posted === undefined ? before.lancado : body.posted,subtype])).rows[0];
       after = (await client.query(`UPDATE ${TABLE()} SET origem=$2,litros=$3,hodometro=$4,local_despesa=$5,comprovante_foto=$6,painel_foto=$7,bomba_foto=$8,valor_combustivel=$9,arla_litros=$10,arla_valor=$11,combustivel_tipo=$12,cliente_nota=$13,hodometro_telemetria_em=$14,hora_despesa=$15,perfil_autor=$16,justificativa_sem_nota=$17 WHERE id=$1 RETURNING *`,[
         after.id,source,body.service === "Abastecimento" ? liters : null,odometer ?? null,
         body.location === undefined ? before?.local_despesa || "" : body.location,
