@@ -1,3 +1,4 @@
+import {operationSnapshot,saveOperationAudit} from '../services/operacaoHistorico.js';
 import {progress,validateEvent,portalError} from '../services/portalStops.js';
 import { getVeiculosPool } from '../db/pool-veiculos.js';
 import { expenseAccess } from '../services/expenseDriverAccess.js';
@@ -83,6 +84,7 @@ minhaViagemRouter.put('/minha-viagem/:id/vinculo', requireAdmin,
       client = await pool.connect();
       await client.query('BEGIN');
       const trip = await tripFor(req.user, req.params.id, client, true);
+      const before=await operationSnapshot(client,'viagem',trip.id,true);
       if (req.body.usuarioId) {
         const { rows } = await client.query(`SELECT perfil_despesas FROM ${t('usuarios')} WHERE id=$1 AND ativo=true AND perfil_despesas IN ('motorista','terceiro') FOR SHARE`, [req.body.usuarioId]);
         if (!rows[0]) throw fail('Selecione um motorista ou terceiro ativo.');
@@ -90,6 +92,7 @@ minhaViagemRouter.put('/minha-viagem/:id/vinculo', requireAdmin,
       }
       await client.query(`UPDATE ${t('viagens_v2')} SET motorista_usuario_id=$2, atualizado_em=NOW() WHERE id=$1`, [trip.id, req.body.usuarioId]);
       await client.query(`INSERT INTO ${t('viagem_portal_vinculo_historico')}(viagem_id,usuario_anterior_id,usuario_novo_id,alterado_por) VALUES($1,$2,$3,$4)`, [trip.id, trip.motorista_usuario_id, req.body.usuarioId, req.user.id]);
+      await saveOperationAudit(client,req,'viagem',trip.id,before,'assignment');
       await client.query('COMMIT'); res.json({ ok: true });
     } catch (error) { if (client) await client.query('ROLLBACK'); next(error); } finally { client?.release(); }
   });

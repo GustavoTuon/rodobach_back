@@ -42,6 +42,16 @@ try {
  await c.query("INSERT INTO test_conhecimentos VALUES(2,'2',123,2)");
  assert.equal(await status(),'cobrado'); // ambiguous legacy link
 
+ // A replacement budget has its own complete identity and must not inherit the old CT-e status.
+ await c.query("UPDATE test_conhecimentos SET statuscon=3 WHERE codigocon=123");
+ await c.query("INSERT INTO test_conhecimentos VALUES(2,'O',456,2)");
+ await c.query("INSERT INTO test_receberconhecimentosvinculados VALUES(2,'A',10,'O',456)");
+ const replacement={id:'replacement',reimbursement:{status:'cobrado',erpDocument:{company:'2',series:'O',code:'456'}}};
+ const results=await reimbursementReceipts([record,replacement],db);
+ assert.equal(results[0].reimbursementSync.status,'needs_review');
+ assert.equal(results[1].reimbursement.status,'recebido');
+ assert.equal(results[1].reimbursement.receivedDate,'2026-11-21');
+
 } finally {await c.query('ROLLBACK');c.release();await pool.end();}
 
 });

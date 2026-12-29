@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import {operationSnapshot,saveOperationAudit} from './operacaoHistorico.js';
 import { pool } from '../db/pool.js';
 import { tableName } from '../config.js';
 
@@ -92,6 +93,7 @@ acompanhamentoRouter.post('/cargas-viagens-v2/cargas/:id/nao-carregada',async(re
     if(reabrir ? typeof motivo!=='string'||motivo.trim().length<5||motivo.length>500 : !motivosNaoCarregada.includes(motivo)) fail('Informe o motivo.');
     if(!reabrir && motivo==='Outro' && observacoes.trim().length<5) fail('Descreva o motivo em Observações.');
     db=await pool.connect();await db.query('BEGIN');
+    const auditBefore=await operationSnapshot(db,'carga',req.params.id,true);
     const {rows}=await db.query(`SELECT status,acompanhamento FROM ${tableName('cargas_v2')} WHERE id=$1 FOR UPDATE`,[req.params.id]);
     if(!rows[0]) fail('Carga não encontrada.',404);
     if(rows[0].status!==(reabrir?'nao_carregada':'aguardando_viagem')) fail('A situação da carga mudou. Atualize a lista antes de continuar.',409);
@@ -105,6 +107,7 @@ acompanhamentoRouter.post('/cargas-viagens-v2/cargas/:id/nao-carregada',async(re
     const entry={tipo:reabrir?'reabertura':'nao_carregada',motivo:motivo.trim(),observacoes:observacoes.trim(),usuario:req.user?.login || '',em:new Date().toISOString()};
     const data={...old,naoCarregada:reabrir?null:entry,historico:[...(old.historico || []),entry]};
     await db.query(`UPDATE ${tableName('cargas_v2')} SET status=$2,acompanhamento=$3::jsonb,atualizado_por_id=$4,atualizado_por_login=$5,atualizado_em=NOW() WHERE id=$1`,[req.params.id,reabrir?'aguardando_viagem':'nao_carregada',JSON.stringify(data),req.user?.id || null,req.user?.login || null]);
+    await saveOperationAudit(db,req,'carga',req.params.id,auditBefore,reabrir?'reopen':'not_loaded');
     await db.query('COMMIT');res.json({ok:true});
   }catch(error){if(db)await db.query('ROLLBACK');next(error);}finally{db?.release();}
 });

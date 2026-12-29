@@ -220,14 +220,30 @@ const today = () => new Date().toLocaleDateString("en-CA", {timeZone:"America/Sa
 const changeSchema = schema.extend({version: z.number().int().positive()});
 const deleteSchema = z.object({version:z.number().int().positive(), reason:z.string().trim().min(5).max(300)}).strict();
 const historyTable = () => tableName("manutencao_plantao_historico");
+manutencaoPlantaoRouter.get('/manutencao-plantao/auditoria',canRead,async(req,res,next)=>{
+  try{
+    const before=req.query.before;
+    if(before!==undefined && (typeof before!=='string' || !/^[1-9]\d{0,17}$/.test(before)))return res.status(400).json({error:'Página inválida.'});
+    const {rows}=await pool.query(`SELECT h.id::text,h.lancamento_id::text AS registro_id,'despesa' AS entidade,
+      h.evento,h.usuario_login,h.ocorrido_em,h.antes,h.depois FROM ${historyTable()} h
+      JOIN ${TABLE()} d ON d.id=h.lancamento_id
+      WHERE ($1::bigint IS NULL OR d.usuario_id=$1) AND ($2::bigint IS NULL OR h.id<$2)
+      ORDER BY h.id DESC LIMIT 51`,[isExpenseDriver(req.user)?req.user.id:null,before || null]);
+    res.set('Cache-Control','no-store').json({history:rows.slice(0,50),next:rows.length>50?rows[49].id:null});
+  }catch(error){next(error);}
+});
 const uuidValid = (req, res) => {
   if (z.uuid().safeParse(req.params.id).success) return true;
   res.status(400).json({error:"Lançamento inválido."}); return false;
 };
 async function audit(client, req, event, before, after) {
   const snapshot = row => row ? { ...row, comprovante_foto: Boolean(row.comprovante_foto),painel_foto:Boolean(row.painel_foto),bomba_foto:Boolean(row.bomba_foto) } : null;
+  const afterSnapshot=snapshot(after);
+  const attachments=[['comprovante_foto','Nota / comprovante'],['painel_foto','Foto do painel'],['bomba_foto','Foto da bomba']]
+    .filter(([field])=>before && before[field]!==after[field]).map(([,name])=>name);
+  if(attachments.length)afterSnapshot.anexos_alterados=attachments;
   await client.query(`INSERT INTO ${historyTable()} (lancamento_id, evento, usuario_id, usuario_login, antes, depois)
-    VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb)`, [after.id,event,req.user.id,req.user.login,before ? JSON.stringify(snapshot(before)) : null,JSON.stringify(snapshot(after))]);
+    VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb)`, [after.id,event,req.user.id,req.user.login,before ? JSON.stringify(snapshot(before)) : null,JSON.stringify(afterSnapshot)]);
 }
 async function validateRegistration(body) {
   if (body.plate && !(await plantaoPlates()).some(item => item.placa === body.plate)) return "Selecione uma placa cadastrada na frota.";
@@ -458,8 +474,8 @@ async function mutate(req, res, next, action) {
     if (action === "status" && body.reimbursement) {
       if(body.reimbursement.erpDocument) {
         const [document]=await reimbursementDocuments(before.placa,before.data_despesa,'',body.reimbursement.erpDocument);
-        if(!document) return await reject(400,'CT-e complementar não encontrado para esta placa e período. Consulte novamente.');
-        body.reimbursement.document=`CT-e ${document.number} · Série ${document.series} · Empresa ${document.company}`;
+        if(!document) return await reject(400,'CT-e ou orçamento não encontrado para esta placa e período. Consulte novamente.');
+        body.reimbursement.document=`${document.type || 'CT-e'} ${document.number} · Série ${document.series} · Empresa ${document.company}`;
         body.reimbursement.customer=document.customerName;
         const projected=(await reimbursementReceipts([{id:before.id,reimbursement:body.reimbursement}]))[0];
         body.reimbursement=projected.reimbursement;
@@ -552,7 +568,7 @@ for (const path of ["lancamentos","conferencia"]) {
       if (!rows[0]) return res.status(404).json({error:"Lançamento não encontrado."});
       if (isExpenseDriver(req.user) && String(rows[0].usuario_id) !== String(req.user.id)) return res.status(403).json({error:"Acesso restrito aos seus lançamentos."});
       const history = await pool.query(`SELECT evento, usuario_login, ocorrido_em, antes, depois FROM ${historyTable()} WHERE lancamento_id=$1 ORDER BY ocorrido_em DESC,id DESC`,[req.params.id]);
-      res.json({history:history.rows});
+      res.set('Cache-Control','no-store').json({history:history.rows});
     } catch(error) {next(error);}
   });
 }
