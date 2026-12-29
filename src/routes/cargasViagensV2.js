@@ -1,3 +1,5 @@
+import {operationSnapshot,saveOperationAudit} from '../services/operacaoHistorico.js';
+import {recordCargaValue} from '../services/cargaHistoricoValores.js';
 import {assignPortal} from '../services/portalStops.js';
 import {applyCargasListPeriod} from '../services/cargasListPeriod.js';
 import { acompanhamentoRouter, saveForecast, saveTripForecasts, forecastAlert, forecastFilter } from '../services/cargasAcompanhamento.js';
@@ -27,6 +29,19 @@ cargasViagensV2Router.use((req, res, next) => {
 });
 const historicalFinancial = carga => ({ ...EMPTY_FINANCIAL, status: "quitado", quitacaoHistorica: carga.quitacaoHistorica });
 cargasViagensV2Router.use(acompanhamentoRouter);
+
+for(const [path,entity] of [['cargas','carga'],['viagens','viagem']]){
+  cargasViagensV2Router.get([`/cargas-viagens-v2/${path}/historico`,`/cargas-viagens-v2/${path}/:id/historico`],async(req,res,next)=>{
+    try{
+      const valid=value=>typeof value==='string' && /^[1-9]\d{0,17}$/.test(value);
+      if((req.params.id!==undefined && !valid(req.params.id)) || (req.query.before!==undefined && !valid(req.query.before)))return res.status(400).json({error:'Registro ou página inválida.'});
+      const {rows}=await pool.query(`SELECT h.id::text,registro_id::text,entidade,evento,usuario_login,ocorrido_em,antes,depois
+        FROM ${tableName('operacao_historico')} h WHERE entidade=$1 AND ($2::bigint IS NULL OR registro_id=$2)
+        AND ($3::bigint IS NULL OR h.id<$3::bigint) ORDER BY h.id DESC LIMIT 51`,[entity,req.params.id || null,req.query.before || null]);
+      res.set('Cache-Control','no-store').json({history:rows.slice(0,50),next:rows.length>50?rows[49].id:null});
+    }catch(error){next(error);}
+  });
+}
 
 const CARGAS = () => tableName("cargas_v2");
 const VIAGENS = () => tableName("viagens_v2");
@@ -843,6 +858,23 @@ cargasViagensV2Router.get("/cargas-viagens-v2/cargas", async (req, res, next) =>
   } catch (error) { next(error); }
 });
 
+cargasViagensV2Router.get('/cargas-viagens-v2/cargas/:id/historico-valores', async (req,res,next) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({error:'Carga inválida.'});
+    const before = req.query.before;
+    if (before !== undefined && (typeof before !== 'string' || !/^\d+$/.test(before))) return res.status(400).json({error:'Página inválida.'});
+    const {rows:[carga]} = await pool.query(`SELECT codigo_carga AS codigo,valor_cliente AS valor,
+      criado_por_login AS "criadoPor",criado_em AS "criadoEm",
+      atualizado_por_login AS "atualizadoPor",atualizado_em AS "atualizadoEm"
+      FROM ${CARGAS()} WHERE id=$1`,[req.params.id]);
+    if (!carga) return res.status(404).json({error:'Carga não encontrada.'});
+    const {rows} = await pool.query(`SELECT h.id::text,valor_anterior AS "valorAnterior",valor_novo AS "valorNovo",
+      usuario_login AS usuario,criado_em AS data FROM ${tableName('carga_historico_valores')} h
+      WHERE carga_id=$1 AND ($2::bigint IS NULL OR h.id<$2::bigint) ORDER BY h.id DESC LIMIT 51`,[req.params.id,before || null]);
+    res.set('Cache-Control','no-store').json({carga,items:rows.slice(0,50),next:rows.length>50?rows[49].id:null});
+  } catch(error) {next(error);}
+});
+
 cargasViagensV2Router.get("/cargas-viagens-v2/cargas/:id", async (req, res, next) => {
   try {
     const { rows } = await pool.query(`${cargaSelect()} WHERE c.id=$1`, [req.params.id]);
@@ -862,7 +894,7 @@ cargasViagensV2Router.post("/cargas-viagens-v2/cargas", async (req, res, next) =
     await client.query("BEGIN");
     const { rows } = await client.query(
       `INSERT INTO ${CARGAS()} (data,cliente,cliente_final,tomador_servico,vendedor,cidade_origem,uf_origem,cidade_destino,uf_destino,material,peso_kg,valor_cliente,condicao_pagamento,observacoes,status,status_aprovacao,criado_por_id,criado_por_login,atualizado_por_id,atualizado_por_login)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'aguardando_viagem',$15,$16,$17,$16,$17) RETURNING id`,
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'aguardando_viagem',$15,$16,$17,$16,$17) RETURNING id,valor_cliente`,
       [date(input.data), text(input.cliente, ""), text(input.clienteFinal), text(input.tomadorServico), text(input.vendedor),
         text(input.origem, ""), text(input.ufOrigem, "").slice(0, 2).toUpperCase(), text(input.destino, ""),
         text(input.ufDestino, "").slice(0, 2).toUpperCase(), text(input.material), number(input.peso),
@@ -870,6 +902,7 @@ cargasViagensV2Router.post("/cargas-viagens-v2/cargas", async (req, res, next) =
         user.id, user.login],
     );
     const id = rows[0].id;
+    await recordCargaValue(client,id,null,rows[0].valor_cliente,user);
     await saveForecast(client,"carga",id,input,user,true);
     await client.query(`UPDATE ${CARGAS()} SET responsavel_erp=$2::jsonb WHERE id=$1`,[id,JSON.stringify(responsavel)]);
     await client.query(`UPDATE ${CARGAS()} SET volumes=$2 WHERE id=$1`,[id,validateCargaVolumes(input)]);
@@ -878,6 +911,7 @@ cargasViagensV2Router.post("/cargas-viagens-v2/cargas", async (req, res, next) =
     await replaceRotas(client, id, input.paradas);
     const saved = await client.query(`${cargaSelect()} WHERE c.id=$1`, [id]);
     const [item] = await enrichCargasFinancial([mapCarga(saved.rows[0])], req.log);
+    await saveOperationAudit(client,req,'carga',id,null,'create');
     await client.query("COMMIT");
     res.status(201).json(item);
   } catch (error) {
@@ -894,9 +928,12 @@ cargasViagensV2Router.put("/cargas-viagens-v2/cargas/:id", async (req, res, next
     client = await pool.connect();
     const user = auditUser(req.user);
     await client.query("BEGIN");
+    const auditBefore=await operationSnapshot(client,'carga',req.params.id,true);
+    const {rows:[previous]} = await client.query(`SELECT valor_cliente FROM ${CARGAS()} WHERE id=$1 FOR UPDATE`,[req.params.id]);
+    if (!previous) {await client.query('ROLLBACK');return res.status(404).json({error:'Carga não encontrada.'});}
     await saveForecast(client,"carga",req.params.id,input,user);
-    const { rowCount } = await client.query(
-      `UPDATE ${CARGAS()} SET data=$2,cliente=$3,cliente_final=$4,tomador_servico=$5,vendedor=$6,cidade_origem=$7,uf_origem=$8,cidade_destino=$9,uf_destino=$10,material=$11,peso_kg=$12,valor_cliente=$13,condicao_pagamento=$14,observacoes=$15,atualizado_por_id=$16,atualizado_por_login=$17,atualizado_em=NOW() WHERE id=$1`,
+    const { rowCount, rows:updated } = await client.query(
+      `UPDATE ${CARGAS()} SET data=$2,cliente=$3,cliente_final=$4,tomador_servico=$5,vendedor=$6,cidade_origem=$7,uf_origem=$8,cidade_destino=$9,uf_destino=$10,material=$11,peso_kg=$12,valor_cliente=$13,condicao_pagamento=$14,observacoes=$15,atualizado_por_id=$16,atualizado_por_login=$17,atualizado_em=NOW() WHERE id=$1 RETURNING valor_cliente`,
       [req.params.id, date(input.data), text(input.cliente, ""), text(input.clienteFinal), text(input.tomadorServico), text(input.vendedor),
         text(input.origem, ""), text(input.ufOrigem, "").slice(0, 2).toUpperCase(), text(input.destino, ""),
         text(input.ufDestino, "").slice(0, 2).toUpperCase(), text(input.material), number(input.peso), number(input.valorCliente),
@@ -907,6 +944,8 @@ cargasViagensV2Router.put("/cargas-viagens-v2/cargas/:id", async (req, res, next
     await client.query(`UPDATE ${CARGAS()} SET volumes=$2 WHERE id=$1`,[req.params.id,validateCargaVolumes(input)]);
     await savePricingFields(client, req.params.id, input);
     await replaceRotas(client, req.params.id, input.paradas);
+    await recordCargaValue(client,req.params.id,previous.valor_cliente,updated[0].valor_cliente,user);
+    await saveOperationAudit(client,req,'carga',req.params.id,auditBefore,'edit');
     await client.query("COMMIT");
     const saved = await pool.query(`${cargaSelect()} WHERE c.id=$1`, [req.params.id]);
     const [item] = await enrichCargasFinancial([mapCarga(saved.rows[0])], req.log);
@@ -924,6 +963,7 @@ cargasViagensV2Router.delete("/cargas-viagens-v2/cargas/:id", async (req, res, n
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const auditBefore=await operationSnapshot(client,'carga',req.params.id,true);
     const current = await client.query(`SELECT id,acompanhamento FROM ${CARGAS()} WHERE id=$1 FOR UPDATE`, [req.params.id]);
     if (!current.rowCount) {
       await client.query("ROLLBACK");
@@ -938,6 +978,7 @@ cargasViagensV2Router.delete("/cargas-viagens-v2/cargas/:id", async (req, res, n
       return res.status(409).json({ error: "Esta carga pertence a uma viagem. Exclua a viagem antes de excluir a carga." });
     }
     await client.query(`DELETE FROM ${CARGAS()} WHERE id=$1`, [req.params.id]);
+    await saveOperationAudit(client,req,'carga',req.params.id,auditBefore,'delete');
     await client.query("COMMIT");
     res.status(204).end();
   } catch (error) { await client.query("ROLLBACK"); next(error); }
@@ -1038,6 +1079,7 @@ cargasViagensV2Router.put("/cargas-viagens-v2/viagens/:id/documento-erp", async 
   try {
     client = await pool.connect();
     await client.query('BEGIN');
+    const auditBefore=await operationSnapshot(client,'viagem',req.params.id,true);
     const {rows} = await client.query(`SELECT placa_veiculo,tipo_propriedade FROM ${VIAGENS()} WHERE id=$1 FOR UPDATE`,[req.params.id]);
     if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({error:'Viagem não encontrada.'}); }
     const input = req.body?.documento;
@@ -1053,6 +1095,7 @@ cargasViagensV2Router.put("/cargas-viagens-v2/viagens/:id/documento-erp", async 
     }
     const user = auditUser(req.user);
     await client.query(`UPDATE ${VIAGENS()} SET documento_erp=$2::jsonb,atualizado_por_id=$3,atualizado_por_login=$4,atualizado_em=NOW() WHERE id=$1`,[req.params.id,documento ? JSON.stringify(documento) : null,user.id,user.login]);
+    await saveOperationAudit(client,req,'viagem',req.params.id,auditBefore,'document');
     await client.query('COMMIT');
     res.json({documentoErp:documento});
   } catch(error) { if (client) await client.query('ROLLBACK'); next(error); }
@@ -1060,15 +1103,21 @@ cargasViagensV2Router.put("/cargas-viagens-v2/viagens/:id/documento-erp", async 
 });
 
 cargasViagensV2Router.put('/cargas-viagens-v2/viagens/:id/itinerario', async (req, res, next) => {
+  let client;
   try {
     const itinerario = parseItinerario(req.body?.itinerario);
     const user = auditUser(req.user);
-    const { rows } = await pool.query(`UPDATE ${VIAGENS()} SET itinerario=$2::jsonb,
+    client=await pool.connect();await client.query('BEGIN');
+    const before=await operationSnapshot(client,'viagem',req.params.id,true);
+    const { rows } = await client.query(`UPDATE ${VIAGENS()} SET itinerario=$2::jsonb,
       atualizado_por_id=$3,atualizado_por_login=$4,atualizado_em=NOW() WHERE id=$1 RETURNING id`,
       [req.params.id, JSON.stringify(itinerario), user.id, user.login]);
-    if (!rows.length) return res.status(404).json({ error: 'Viagem não encontrada.' });
+    if (!rows.length) {await client.query('ROLLBACK');return res.status(404).json({ error: 'Viagem não encontrada.' });}
+    await saveOperationAudit(client,req,'viagem',req.params.id,before,'itinerary');
+    await client.query('COMMIT');
     res.json({ itinerario });
-  } catch (error) { next(error); }
+  } catch (error) { if(client)await client.query('ROLLBACK');next(error); }
+  finally{client?.release();}
 });
 
 cargasViagensV2Router.get("/cargas-viagens-v2/viagens/:id", async (req, res, next) => {
@@ -1141,6 +1190,7 @@ cargasViagensV2Router.post("/cargas-viagens-v2/viagens", async (req, res, next) 
     }
     await assignPortal(client,id,input,user.id);
     await syncViagemStatus(client, id);
+    await saveOperationAudit(client,req,'viagem',id,null,'create');
     await client.query("COMMIT");
     const saved = await pool.query(`${viagemSelect()} WHERE v.id=$1`, [id]);
     const [item] = await enrichViagensFinancial([mapViagem(saved.rows[0])], req.log);
@@ -1159,6 +1209,7 @@ cargasViagensV2Router.put("/cargas-viagens-v2/viagens/:id", async (req, res, nex
     const user = auditUser(req.user);
     const docs = input.docs || {};
     await client.query("BEGIN");
+    const auditBefore=await operationSnapshot(client,'viagem',req.params.id,true);
     const current = await client.query(`SELECT id,motorista_usuario_id,motorista,placa_veiculo,tipo_propriedade FROM ${VIAGENS()} WHERE id=$1 FOR UPDATE`, [viagemId]);
     if (!current.rowCount) {
       await client.query("ROLLBACK");
@@ -1215,6 +1266,7 @@ cargasViagensV2Router.put("/cargas-viagens-v2/viagens/:id", async (req, res, nex
       );
     }
     await syncViagemStatus(client, viagemId);
+    await saveOperationAudit(client,req,'viagem',req.params.id,auditBefore,'edit');
     await client.query("COMMIT");
     const saved = await pool.query(`${viagemSelect()} WHERE v.id=$1`, [viagemId]);
     const [item] = await enrichViagensFinancial([mapViagem(saved.rows[0])], req.log);
@@ -1227,6 +1279,7 @@ cargasViagensV2Router.delete("/cargas-viagens-v2/viagens/:id", async (req, res, 
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const auditBefore=await operationSnapshot(client,'viagem',req.params.id,true);
     const current = await client.query(`SELECT id,motorista_usuario_id,motorista,placa_veiculo,tipo_propriedade FROM ${VIAGENS()} WHERE id=$1 FOR UPDATE`, [req.params.id]);
     if (!current.rowCount) {
       await client.query("ROLLBACK");
@@ -1241,6 +1294,7 @@ cargasViagensV2Router.delete("/cargas-viagens-v2/viagens/:id", async (req, res, 
         [cargaIds, auditUser(req.user).id, auditUser(req.user).login],
       );
     }
+    await saveOperationAudit(client,req,'viagem',req.params.id,auditBefore,'delete');
     await client.query("COMMIT");
     res.status(204).end();
   } catch (error) { await client.query("ROLLBACK"); next(error); }
@@ -1259,6 +1313,7 @@ cargasViagensV2Router.put("/cargas-viagens-v2/cargas/:id/documentos", async (req
     const documentos = Array.isArray(req.body?.documentos) ? req.body.documentos : [];
     const user = auditUser(req.user);
     await client.query("BEGIN");
+    const auditBefore=await operationSnapshot(client,'carga',req.params.id,true);
     const carga = await client.query(`SELECT id,status,bonificacao FROM ${CARGAS()} WHERE id=$1 FOR UPDATE`, [req.params.id]);
     if (!carga.rowCount) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Carga nao encontrada." }); }
     if (carga.rows[0].status === 'nao_carregada') { await client.query('ROLLBACK'); return res.status(409).json({error:'Reabra a carga antes de vincular documentos.'}); }
@@ -1289,6 +1344,7 @@ cargasViagensV2Router.put("/cargas-viagens-v2/cargas/:id/documentos", async (req
     if (trip.rows[0]) await syncViagemStatus(client, trip.rows[0].viagem_id);
     const saved = await client.query(`${cargaSelect()} WHERE c.id=$1`, [req.params.id]);
     const mapped = mapCarga(saved.rows[0]);
+    await saveOperationAudit(client,req,'carga',req.params.id,auditBefore,'document');
     await client.query("COMMIT");
     committed = true;
     client.release();

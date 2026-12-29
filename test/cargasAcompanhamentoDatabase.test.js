@@ -1,3 +1,4 @@
+import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
@@ -23,6 +24,12 @@ test('SQL real isolado: previsoes, conflitos, nao carregamento, reabertura e ale
     await db.query('ALTER TABLE pg_temp.viagem_cargas_v2 ADD FOREIGN KEY (viagem_id) REFERENCES pg_temp.viagens_v2(id) ON DELETE CASCADE, ADD FOREIGN KEY (carga_id) REFERENCES pg_temp.cargas_v2(id) ON DELETE CASCADE');
     await db.query('ALTER TABLE pg_temp.carga_documentos_v2 ADD FOREIGN KEY (carga_id) REFERENCES pg_temp.cargas_v2(id) ON DELETE CASCADE');
     await db.query('ALTER TABLE pg_temp.carga_rotas_v2 ADD FOREIGN KEY (carga_id) REFERENCES pg_temp.cargas_v2(id) ON DELETE CASCADE');
+    for(const [file,name] of [['103_carga_historico_valores.sql','carga_historico_valores'],['104_auditoria_cargas_viagens.sql','operacao_historico']]){
+      if(names.includes(name))continue;
+      const migration=await readFile(new URL('../sql/'+file,import.meta.url),'utf8');
+      await db.query(migration.replace('CREATE TABLE IF NOT EXISTS '+name,'CREATE TEMP TABLE '+name));
+      names.push(name);
+    }
     const query = async (sql, args) => {
       if (sql === 'BEGIN') return db.query('SAVEPOINT route_write');
       if (sql === 'COMMIT') return db.query('RELEASE SAVEPOINT route_write');

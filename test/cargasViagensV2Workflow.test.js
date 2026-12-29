@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import request from 'supertest';
+import {readFile} from 'node:fs/promises';
 import {pool} from '../src/db/pool.js';
 import {clientPool} from '../src/db/clientPool.js';
 import {tableName} from '../src/config.js';
@@ -15,6 +16,8 @@ test('real SQL: document before trip, trip edit, removal, conflict and rollback'
   const names = ['cargas_v2','viagens_v2','viagem_cargas_v2','carga_rotas_v2','carga_documentos_v2'];
   try {
     await db.query('BEGIN');
+    const historyMigration=await readFile(new URL('../sql/103_carga_historico_valores.sql',import.meta.url),'utf8');
+    await db.query(historyMigration.replace('CREATE TABLE IF NOT EXISTS carga_historico_valores','CREATE TEMP TABLE carga_historico_valores'));
     for (const name of names) {
       await db.query(`CREATE TEMP TABLE ${name} (LIKE ${tableName(name)} INCLUDING DEFAULTS INCLUDING INDEXES) ON COMMIT DROP`);
       const columns = await db.query(`SELECT attname FROM pg_attribute WHERE attrelid=$1::regclass AND attname='id'`, [`pg_temp.${name}`]);
@@ -26,6 +29,13 @@ test('real SQL: document before trip, trip edit, removal, conflict and rollback'
     await db.query('ALTER TABLE pg_temp.viagem_cargas_v2 ADD FOREIGN KEY (viagem_id) REFERENCES pg_temp.viagens_v2(id) ON DELETE CASCADE, ADD FOREIGN KEY (carga_id) REFERENCES pg_temp.cargas_v2(id) ON DELETE CASCADE');
     await db.query('ALTER TABLE pg_temp.carga_documentos_v2 ADD FOREIGN KEY (carga_id) REFERENCES pg_temp.cargas_v2(id) ON DELETE CASCADE');
     await db.query('ALTER TABLE pg_temp.carga_rotas_v2 ADD FOREIGN KEY (carga_id) REFERENCES pg_temp.cargas_v2(id) ON DELETE CASCADE');
+    names.push('carga_historico_valores');
+    for(const [file,name] of [['103_carga_historico_valores.sql','carga_historico_valores'],['104_auditoria_cargas_viagens.sql','operacao_historico']]){
+      if(names.includes(name))continue;
+      const migration=await readFile(new URL('../sql/'+file,import.meta.url),'utf8');
+      await db.query(migration.replace('CREATE TABLE IF NOT EXISTS '+name,'CREATE TEMP TABLE '+name));
+      names.push(name);
+    }
     const query = async (sql, args) => {
       if (sql === 'BEGIN') return db.query('SAVEPOINT route_write');
       if (sql === 'COMMIT') return db.query('RELEASE SAVEPOINT route_write');
@@ -39,7 +49,7 @@ test('real SQL: document before trip, trip edit, removal, conflict and rollback'
     t.mock.method(pool, 'connect', async () => ({query, release(){}}));
     t.mock.method(pool, 'query', query);
     t.mock.method(clientPool, 'query', async (sql,args) => ({rows:sql.includes('financeiro.responsaveis') && args?.[0]==='1' ? [{codigo:'1',empresa:'1',nome:'Responsavel ERP'}] : []}));
-    const app=express(); app.use(express.json()); app.use(cargasViagensV2Router);
+    const app=express(); app.use(express.json());app.use((req,_res,next)=>{req.user={id:7,login:'auditor-teste'};next();}); app.use(cargasViagensV2Router);
     app.use((err,_req,res,_next)=>res.status(err.statusCode || 500).json({error:err.message}));
     const create=await request(app).post('/cargas-viagens-v2/cargas').send({cliente:'QA isolated',responsavel:{codigo:'1',empresa:'1',nome:'Nome incorreto'}});
     assert.equal(create.status,201,JSON.stringify(create.body));
@@ -51,6 +61,13 @@ test('real SQL: document before trip, trip edit, removal, conflict and rollback'
     assert.equal(editLoad.status,200,JSON.stringify(editLoad.body));
     assert.equal(editLoad.body.valorCliente,1234);
     assert.equal(editLoad.body.paradas[0].cidade,'Parada');
+    const audit=await request(app).get(`/cargas-viagens-v2/cargas/${id}/historico`).expect(200);
+    assert.equal(audit.body.history[0].usuario_login,'auditor-teste');
+    assert.equal(audit.body.history[0].antes.valor_cliente,'0.00');
+    assert.equal(audit.body.history[0].depois.valor_cliente,'1234.00');
+    assert.equal(audit.body.history[0].depois.paradas[0].cidade,'Parada');
+    const history=await request(app).get(`/cargas-viagens-v2/cargas/${id}/historico-valores`).expect(200);
+    assert.deepEqual(history.body.items.map(item=>[item.valorAnterior,item.valorNovo]),[['0.00','1234.00'],[null,'0.00']]);
     const originalBeforeCopy = await request(app).get(`/cargas-viagens-v2/cargas/${id}`);
     const duplicate = await request(app).post('/cargas-viagens-v2/cargas').send({
       ...editLoad.body,
@@ -175,6 +192,11 @@ test('real SQL: document before trip, trip edit, removal, conflict and rollback'
     await request(app).put('/cargas-viagens-v2/cargas/99999/documentos').send({documentos:[]}).expect(404);
     assert.equal((await db.query('SELECT COUNT(*)::int AS total FROM pg_temp.carga_documentos_v2')).rows[0].total,2);
     await request(app).delete(tripUrl).expect(204);
+    const deletedAudit=await request(app).get(`${tripUrl}/historico`).expect(200);
+    assert.equal(deletedAudit.body.history[0].evento,'delete');
+    assert.equal(deletedAudit.body.history[0].depois,null);
+    assert.equal(deletedAudit.body.history[0].usuario_login,'auditor-teste');
+    assert.ok(deletedAudit.body.history[0].antes.cargas.length);
     assert.equal((await db.query('SELECT status FROM pg_temp.cargas_v2 WHERE id=$1',[id])).rows[0].status,'entregue');
     assert.equal((await db.query('SELECT COUNT(*)::int AS total FROM pg_temp.viagem_cargas_v2')).rows[0].total,0);
     await request(app).delete(`/cargas-viagens-v2/cargas/${id}`).expect(204);
